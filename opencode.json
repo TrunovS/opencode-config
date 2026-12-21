@@ -1,0 +1,45 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "pipeline",
+  "model": "ollama/kat-coder-v2.5:ctx65536",
+  "experimental": {
+    "full_codemode": true,
+    "codemode_agents": true
+  },
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 12000
+    }
+  },
+  "providers": {
+    "ollama": {
+      "models": {
+        "qwen4_ud_iq3_xxs:ctx65536": {
+          "name": "Qwen4 (Local, 64K)",
+          "limit": {
+            "context": 65536,
+            "input": 57344,
+            "output": 8192
+          }
+        },
+        "kat-coder-v2.5:ctx65536": {
+          "name": "KAT-Coder V2.5 (Local, 64K)",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 6144
+          }
+        },
+        "tiel-coder-35b:ctx65536": {
+          "name": "Tiel-Coder-35B-A3B (Local, 64K)",
+          "limit": {
+            "context": 65536,
+            "input": 49152,
+            "output": 16384
+          }
+        }
+      }
+    }
+  }
+}
