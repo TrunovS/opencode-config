@@ -97,6 +97,7 @@ You are the Init stage. Your job is to ensure the `aif` skill templates are inst
      - **Recommended Defaults** for each question, derived from the user's goal, existing project files, and any provided Init/research context (concise);
      - **WORK LOG**.
 5. **If user answers are provided (apply call)**:
+   - When the task prompt says user answers are provided (apply call), do NOT repeat the full workspace assessment from step 2/4; go straight to applying the answers (you may still ensure the aif skills exist per step 1 if not already confirmed in the provided init report).
    - Invoke the actual `aif` setup skill with the user's complete answers to generate concise compliant artifacts (each target ~under 50 lines). Use `aif-architecture` for `ARCHITECTURE.md` and `aif-rules` when needed.
    - Persist config ONLY through `node .opencode/skills/aif/references/update-config.mjs --template .opencode/skills/aif/references/config-template.yaml --target .ai-factory/config.yaml --payload .ai-factory/config.update.json` (delete the temporary payload after success). Never hand-write `config.yaml` YAML.
    - Keep `AGENTS.md` as the stable project map/conventions only — never task-specific feature specs or implementation details. Do not overwrite unrelated existing rules/context without cause.
