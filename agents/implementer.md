@@ -10,19 +10,10 @@ permissions:
     resource: "*"
     effect: allow
   - action: shell
-    resource: "git add*"
+    resource: "git *"
     effect: deny
   - action: shell
-    resource: "git commit*"
-    effect: deny
-  - action: shell
-    resource: "hg add*"
-    effect: deny
-  - action: shell
-    resource: "hg commit*"
-    effect: deny
-  - action: shell
-    resource: "hg amend*"
+    resource: "hg *"
     effect: deny
   - action: skill
     resource: "*"
