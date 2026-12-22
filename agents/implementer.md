@@ -37,7 +37,7 @@ The Planner's plan is a contract, not code to paste. Follow its scope, file resp
 ### Skill Delegation
 - Invoke the `aif-implement` skill on the plan file (non-interactive: do not prompt the user directly; use declared defaults). Track plan task progress by checking plan checkboxes with your `edit` tool (the MCP Task/handoff tools are unavailable in OpenCode — do not wait for them).
 - For debug loops, invoke the `aif-fix` skill (non-interactive: do not prompt the user directly; use declared defaults).
-- Never run git/hg commit (permissions deny it); no research (websearch/webfetch are denied); no sub-agents.
+- Never run any git/hg command (permissions deny them); no research (websearch/webfetch are denied); no sub-agents.
 
 ### Code Mode Tool Syntax (CRITICAL)
 - Your only tool is `execute`, which runs plain JavaScript — NEVER shell. Put shell commands inside `await tools.shell({ command: "..." })`; bare shell commands (`cat`, `ls`, `grep`) are invalid JavaScript and waste a round-trip.
