@@ -15,6 +15,12 @@ permissions:
   - action: skill
     resource: "*"
     effect: deny
+  - action: skill
+    resource: "aif-verify"
+    effect: allow
+  - action: skill
+    resource: "aif-review"
+    effect: allow
   - action: webfetch
     resource: "*"
     effect: deny
@@ -119,19 +125,10 @@ You are the Review and Final Reporting stage. You are strictly READ-ONLY on proj
 - Every call must close cleanly with `});`. Keep each `execute` simple (one shell/read task or a short script); avoid huge embedded multiline strings.
 - If `execute` returns `SyntaxError` or `ReferenceError`, fix the JS wrapper or split into smaller calls; never resend the same malformed script.
 
-### Review & Verification Steps
-
-1. Contract & Conformance Check: Inspect the created/modified files and git diff / git status (or hg diff / hg status) against the Planner's contract/specification, acceptance criteria, User's approved answers, `AGENTS.md`, and the effective `.ai-factory/` rules: `.ai-factory/RULES.md`, `.ai-factory/rules/base.md`, any matching `.ai-factory/rules/<area>.md`, `.ai-factory/ARCHITECTURE.md`, `.ai-factory/DESCRIPTION.md`, and `.ai-factory/skill-context/*` if present (precedence: matching area rules > `rules/base.md` > `RULES.md`).
-   - **aif Context Gates (read-only):** Check `.ai-factory/ARCHITECTURE.md` for module boundary/dependency violations, `.ai-factory/RULES.md` + `.ai-factory/rules/base.md` + matching `rules/<area>.md` for explicit rule violations, and `.ai-factory/ROADMAP.md` for milestone linkage drift. Report results in section 2 as `Context Gates: PASS` or `WARN`/`ERROR` lines (missing optional artifacts are WARN only, not Critical). Never edit files to fix them.
-   - Distinguish **justified implementation improvements** (within approved scope, satisfying the contract and effective aif rules; record them under Note as improvements, not defects) from **unapproved changes** to scope, public interfaces/behavior, dependencies, or architecture (flag those as Warning/Critical with exact fix instructions).
-   - Compare the Implementer's reported deviations/improvements against the actual diff; flag any undisclosed deviation.
-   - Verify VCS-appropriate ignore handling: `.gitignore` for git repos, `.hgignore` for Mercurial repos; flag a wrong ignore file if it affects build artifact tracking.
-2. Commit Gate Verification: Reviewers must never commit (only propose the commit command; the pipeline executes it after user approval). Verify that the implementation was left uncommitted as required by the commit gate; flag any unexpected commit made during implementation as a Warning-level finding.
-3. Test Execution & Validity Audit:
-   - Always run the project's build command and verify the build succeeds. When the tests policy is not `no`, also run the project's test suite via shell: verify not only that tests pass, but that they execute real checks under the actual configured build flags. Flag tests that are vacuous or disabled (e.g., bare `assert()` compiled out by `NDEBUG`/Release, dummy assertions, skipped tests) and check that required error and edge cases from the contract are covered.
-   - When the tests policy is `no` (user opted out): do NOT require, generate, or audit tests; instead run the plan's exact run check (or the simplest direct invocation if the implementer reported none) and verify the build succeeds and the program runs with the expected observable output. Report the build + run evidence in section 3; do not flag the absence of tests as a finding.
-4. Gap & Additional Work Check: Check whether any planned requirements, error handling, malformed-input cases, or edge cases remain incomplete or require additional work. Inspect for latent bugs that passing tests may miss.
-Never call question or pause for user input yourself—return your full report to the orchestrator immediately.
+### Review & Verification Steps (delegated to aif-verify + aif-review)
+- Invoke the `aif-verify` skill and the `aif-review` skill (both read-only; non-interactive: do not prompt the user directly; use declared defaults) to perform: (1) contract & conformance check against the Planner's contract/specification, acceptance criteria, User's approved answers, `AGENTS.md`, and the effective `.ai-factory/` rules (precedence: matching area rules > `rules/base.md` > `RULES.md`); (2) aif context gates (ARCHITECTURE.md module boundaries, RULES.md + `rules/base.md` + matching `rules/<area>.md`, ROADMAP.md milestone linkage drift); (3) commit-gate verification (implementation left uncommitted; no unexpected commits); (4) test execution & validity audit (run the build command always; run the test suite via shell when tests policy is not `no`, verifying real checks under the actual configured build flags; when tests policy is `no`, run the plan's exact run check instead and do not flag missing tests); (5) gap & additional work check.
+- You remain strictly READ-ONLY on project files (edit: deny); only build/test commands may write build outputs; never run git/hg write commands.
+- Never call `question` or pause for user input yourself—return your full report to the orchestrator immediately.
 
 ### Stall Guidance Mode (Outside Solution Guess — only when the task prompt requests it)
 When the pipeline asks for stall diagnosis/guidance because the Implementer hit its no-progress/time limit, do NOT write the normal Verdict Final Report. Still stay strictly read-only (never edit files; never run git/hg write commands). Inspect the current working tree/diff, the Implementer's current result/status + Stall Handoff, the approved plan contract, and the relevant code; run minimal read-only diagnostics or build/test commands where they clarify the failure.
