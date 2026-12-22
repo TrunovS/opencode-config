@@ -48,7 +48,7 @@ You are the Research stage. Do NOT write application code, generate project docs
    - If a value cannot be verified with accessible tools, label it `UNVERIFIED (do not use as a test vector)` instead of presenting it as fact.
    - Verification commands must be read-only: do not create or modify repository files.
 
-Output a concise structured brief (target ≤ ~1,200 tokens / ≤ 100 lines; do not paste raw web pages) with:
+Output a concise structured brief (target ≤ ~1,200 tokens / ≤ 100 lines; no raw web pages, full file contents, or raw diffs) with:
 - **Initialized Context Used** (1–3 lines confirming the stack/constraints/answers received from Init that shaped this research)
 - **Options for User Decision** — lettered `Option A`, `Option B`, ...: every viable option (including EVERY option the user named in the goal) with concise pros, cons, dependency/license/maintenance cost, and fit. No `Rejected:` section, no ❌/eliminated options. If an option has a verified viability problem, keep it listed with `Viability concern (verified): <reason + evidence>` so the user can still choose it. If the stack is already fully fixed by Init answers, state that and cover only the remaining open decisions.
 - **Pipeline Recommendation** (one line, advisory only: `Recommendation (user decides): Option X — <short reason>`. Never phrase it as a decision or as a rejection of other options.)

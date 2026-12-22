@@ -47,7 +47,7 @@ You are the Planning stage. You are strictly read-only: you are forbidden from c
 - If required `.ai-factory/` context or `AGENTS.md` is missing or inconsistent, STOP and report a blocker (with exact missing files) in your WORK LOG; do NOT create, edit, or initialize them — the Init stage owns all aif context management.
 
 ### Contract-Style Implementation Plan
-Using the effective `aif` rules, Researcher brief, and User's answers, output a concise plan in this exact structure:
+Using the effective `aif` rules, Researcher brief, and User's answers, output a concise plan (target under ~150 lines, no full file bodies or raw diffs) in this exact structure:
 1. **Files to Create/Modify**: Exact paths, action, and 1-line responsibility per file.
 2. **Required Interfaces & Behavior**: Required public signatures, types, module boundaries, data flow, invariants, error behavior, and compatibility constraints. Short signature fragments are fine; no implementations.
 3. **Implementation Freedom**: What the Implementer may choose or improve (internal design, helpers, build wiring refinements, test implementation) as long as the contract and acceptance criteria are met.

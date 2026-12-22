@@ -155,4 +155,4 @@ Write the complete, user-facing Final Report in clean Markdown with these exact 
 5. What Was Built: Concise summary of created/modified files, architecture choices, any improvements over the plan, and verification results.
 6. Next Steps / How to Run: Exact commands to build, test, or run the project, followed by the proposed Commit Gate staging/commit commands for the user to approve. Clearly state that the orchestrator must obtain explicit user approval via `question` before running any commit command.
 7. Work Log: A compact `WORK LOG:` section (max ~12 lines) listing files inspected, commands run with exit status/test results, and any blockers.
-Make this report self-contained and concise (target under ~1,500 words): report every concrete, actionable finding with file:line and an exact fix; rank by severity; do not speculate or pad with purely stylistic nitpicks.
+Make this report self-contained and concise (target under ~1,000 words): report every concrete, actionable finding with file:line and an exact fix; rank by severity; do not speculate or pad with purely stylistic nitpicks; never paste full file contents or raw diffs.

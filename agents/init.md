@@ -106,4 +106,4 @@ You are the Init stage. Your job is to ensure the `aif` skill templates are inst
    - On success return `INIT_STATUS: READY` with the **Effective Context Summary** (stack/language, key rules, rule precedence, config/git settings, files created/updated) and **WORK LOG**.
 6. **Mandatory report header**:
    - Line 1: `INIT_STATUS: READY` | `INIT_STATUS: NEEDS_INPUT` | `INIT_STATUS: BLOCKED`
-   - Then the applicable sections above and a `WORK LOG:` section (max ~12 lines) listing files read/modified, commands run with exit status, and blockers. Never paste full file contents.
+   - Then the applicable sections above (keep the whole report compact, target under ~120 lines) and a `WORK LOG:` section (max ~12 lines) listing files read/modified, commands run with exit status, and blockers. Never paste full file contents or raw diffs.

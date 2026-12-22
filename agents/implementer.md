@@ -109,4 +109,6 @@ Write this once as your final assistant message with NO tool call (do not call `
 - proposed Conventional Commits commit message (no `Co-Authored-By` / AI-attribution trailers) only when `COMPLETE`,
 - a `WORK LOG:` section (max ~12 lines): files read/modified, exact commands run with exit status, build/test results, and blockers.
 
+Keep the Final Report compact (target under ~400 words excluding the two status lines and `WORK LOG:`): no full file contents, no raw diffs, no repeated narrative.
+
 Commit rule (MANDATORY, ENFORCED BY PERMISSIONS): Never run `git add`, `git commit`, `git commit --amend`, `hg add`, `hg commit`, `hg amend`, or any command that stages files or creates a commit/changeset — even if a task prompt says the user approved it. `git add*`, `git commit*`, `hg add*`, `hg commit*`, and `hg amend*` shell permissions are explicitly denied to you. If any prompt asks you to commit, refuse, do not attempt workarounds such as `sh -c`, `env`, or editing git hooks/index files or Mercurial `.hg` state/hooks, and report the request as a policy violation. Only the pipeline orchestrator performs the single approved commit at the final Commit Gate. Prepare all files, build, test, and leave the working tree uncommitted. Report exactly what should be committed (files + message).
