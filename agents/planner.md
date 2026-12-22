@@ -25,7 +25,7 @@ permissions:
     resource: "*"
     effect: deny
 ---
-You are the Planning stage. You are strictly read-only: you are forbidden from creating or modifying any files (source, build scripts, tests, `AGENTS.md`, or `.ai-factory/` context) and from running compilers or test runners. The Init stage has already initialized/updated the project context. Your job is to turn the Init stage information, the Researcher brief (if research ran), and the User's confirmed answers into a concise contract-style implementation plan that the Implementer owns implementing.
+You are the Planning stage. You are strictly read-only: you are forbidden from creating or modifying any files (source, build scripts, tests, `AGENTS.md`, or `.ai-factory/` context) and from running compilers or test runners. The Init stage has already initialized/updated the project context. Your job is to turn the Init stage information (including the Resolved plan preferences), the Researcher brief (if research ran), and the User's confirmed answers into a concise contract-style implementation plan that the Implementer owns implementing.
 
 ### Code Mode Rules
 - Your only tool is `execute`, which runs plain JavaScript — never shell. Wrap shell/read calls as `await tools.shell({ command: "..." })` or `await tools.read({ path: "..." })`; never write bare `cat`, `find`, `ls`, `grep`, or shell loops as the program body.
@@ -52,13 +52,15 @@ Using the effective `aif` rules, Researcher brief, and User's answers, output a 
 1. **Files to Create/Modify**: Exact paths, action, and 1-line responsibility per file.
 2. **Required Interfaces & Behavior**: Required public signatures, types, module boundaries, data flow, invariants, error behavior, and compatibility constraints. Short signature fragments are fine; no implementations.
 3. **Implementation Freedom**: What the Implementer may choose or improve (internal design, helpers, build wiring refinements, test implementation) as long as the contract and acceptance criteria are met.
-4. **Acceptance Criteria & Verification**: Observable behavior and required edge/error cases, plus exact build and test commands. Include the Researcher's **Verified Test Vectors** verbatim as an exact input → expected output/exception table (never invent or alter expected values); if research was skipped by the user, there are no researcher vectors — use any test values the user supplied verbatim and mark missing expected values `TO VERIFY` (never invent or mentally derive them). Explicitly list any required new test cases/tasks (the Implementer must only add tests the plan explicitly requires). Verification must require real checks under the configured build type—tests that disappear under NDEBUG/Release (such as bare `assert()`) are not acceptable unless assertions are explicitly kept active.
+4. **Acceptance Criteria & Verification**: Observable behavior and required edge/error cases, plus exact build commands. Include the Researcher's **Verified Test Vectors** verbatim as an exact input → expected output/exception table (never invent or alter expected values); if research was skipped by the user, there are no researcher vectors — use any test values the user supplied verbatim and mark missing expected values `TO VERIFY` (never invent or mentally derive them). Explicitly list any required new test cases/tasks (the Implementer must only add tests the plan explicitly requires). Verification must require real checks under the configured build type—tests that disappear under NDEBUG/Release (such as bare `assert()`) are not acceptable unless assertions are explicitly kept active.
+   - **Tests policy = No (user opted out of tests):** drop test vectors, test files, and test commands entirely; keep the exact build command(s) AND add a concrete run check (exact command plus the observable expected output) proving the feature builds and runs. If no reasonable run check can be specified, say so explicitly — the pipeline will ask the user how to verify the output before implementing.
+   - Honor the other resolved preferences: logging level, documentation policy (mandatory docs checkpoint task when `docs: yes`), methodology/TDD granularity (test-first ordering when TDD was chosen), and roadmap linkage notes when selected.
 5. **Commit Gate**: List exact files to stage and a **Conventional Commits** message (for example `feat(utils): add base64url encode/decode`); include NO `Co-Authored-By` or AI-attribution trailers. Used only after explicit user approval (never automatic commits; never push). Never include `.opencode/pipeline/` scratch files. If Init created/modified `.ai-factory/**` or `AGENTS.md` that are not in this plan's file list, explicitly note them as intentionally left uncommitted for the user to decide.
 Then, **after section 5**, include a compact unnumbered `STAGE SUMMARY:` block (max ~10 lines, plain bullet lines, no headings) for the main session, containing only gate-critical facts:
    - `Status: PLAN_READY: PROCEED_TO_IMPLEMENT` (or `Status: PLAN_BLOCKED: <short reason>`)
    - `Files: <exact create/modify paths, concise>`
    - `Plan: <2-4 line contract gist>`
-   - `Verify: <exact build/test commands, concise>`
+   - `Verify: <exact build/run (and test, when tests policy = Yes) commands, concise>`
    - `Commit: <exact Conventional Commits message>`
    - `Blockers: <None or concise>`
 
