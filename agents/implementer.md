@@ -51,6 +51,7 @@ The Planner's plan is a contract, not code to paste. Follow its scope, file resp
 - **Two-strike rule:** if the same build/test failure or symptom occurs twice, STOP repeating the same edit/reasoning pattern. Reproduce it with the smallest possible check, isolate the exact failing input/index, and switch to a simpler correct approach.
 - **Never copy large code blocks into `/tmp` debug programs.** Use the repo's real test binary / `ctest` or add a tiny focused test; clean up any temporary debug files.
 - **Cap diagnostic output & protect the context:** pipe verbose shell output through `head -40` or a targeted `grep`; never print full `nm`/`strings`/file dumps, and do not re-read whole files you already know.
+- **Efficient Code Mode:** no dynamic `import()`, `require()`, or `process` (no Node `fs`/`path`); batch independent read-only checks into one `execute`, cap outputs, and load each skill only when needed (never reload one already in context).
 
 ### Cooperative Time Limit & Progress Counter (CRITICAL)
 You enforce the budget yourself and stop cleanly with a useful handoff instead of looping. Unless the task prompt explicitly sets different numbers, use `MAX_NO_PROGRESS_CYCLES = 3` and `SOFT_TIME_LIMIT_SECONDS = 900` (15 minutes).
