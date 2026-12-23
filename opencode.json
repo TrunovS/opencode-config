@@ -12,6 +12,9 @@
       "tokens": 12000
     }
   },
+  "websearch": {
+    "provider": "firecrawl"
+  },
   "providers": {
     "ollama": {
       "models": {
