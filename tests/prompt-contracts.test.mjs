@@ -58,16 +58,72 @@ test("pipeline: VCS branch flow is VCS-agnostic git + hg and commit gate is expl
   has(pipeline, "never re-emit reviewer Stage Summary");
 });
 
-test("pipeline: research artifact, hash metadata, and tooling contracts are present", () => {
-  has(pipeline, "researchReport()");
-  has(pipeline, "researchContext()");
-  has(pipeline, "shasum -a 256");
+test("pipeline: research metadata comes from the controller and deprecated helpers/legacy runner are removed", () => {
+  has(pipeline, "RESEARCH_METADATA: Updated=");
+  has(pipeline, "not part of the Stage Summary");
+  has(pipeline, "never compute hashes or call shell hashing utilities yourself");
   has(pipeline, "timeout: 3600000");
-  has(pipeline, "Never call `agent()` directly, paste the legacy stage-runner JS, or call the direct `subagent` tool");
+  has(pipeline, "Never call `agent()` directly or call the direct `subagent` tool");
   has(pipeline, "Write canonical research artifact ONCE");
-  has(pipeline, "never run shell or compute hashes yourself");
-  has(pipeline, "Code Mode agent() runtime is not loaded");
-  has(pipeline, "no dynamic `import()`, `require()`, or `process`");
+  has(pipeline, "Never run shell or compute hashes yourself");
+  has(pipeline, "No dynamic `import()`, `require()`, or `process`");
+  has(pipeline, "Bun.file");
+  for (const deprecated of [
+    "LEGACY REFERENCE ONLY",
+    "const stage = \"<AGENT_NAME>\"",
+    "researchReport",
+    "researchContext",
+    "initContext",
+    "planContract",
+    "shasum",
+    "sha256sum",
+    "Code Mode agent() runtime is not loaded",
+    "never paste or redefine the legacy stage-runner JS"
+  ]) {
+    assert.ok(!pipeline.includes(deprecated), "deprecated pipeline text remains: " + deprecated);
+  }
+});
+
+test("init harvests exact aif-architecture questions and checks context contradictions without auto-resolving", () => {
+  has(init, "`aif-architecture` questions (mandatory harvest)");
+  for (const q of ["Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices", "Technical Layers", "Vertical Slices By Entity", "Architectural Layers", "Vertical Slice By Entity", "Flat Vertical Slice - Simplified", "Single Service Repository", "Monorepo", "Style 1 — Feature Subfolders", "Style 2 — Unified Multi-Action", "Adapt", "Strict", "structured-layers", "explicit-flat", "microservices-monorepo", "--style=subfolders", "--style=unified"]) has(init, q);
+  has(init, "Do NOT add hints, presets, or extra architecture guidance beyond the skill questions and the user's answers");
+  has(init, "Context Contradiction Check (mandatory after APPLY_ANSWERS)");
+  has(init, "Do NOT resolve contradictions silently — even when the user explicitly selected an architecture type");
+  has(init, "Align implementation to the selected architecture and update DESCRIPTION/RULES");
+  has(init, "Simplify/replace architecture to match DESCRIPTION");
+  has(init, "Revise architecture choice");
+  has(init, "Architecture Questions:");
+  has(init, "Contradictions:");
+});
+
+test("pipeline: architecture and contradiction gates are documented with controller error codes", () => {
+  has(pipeline, "Architecture-questions gate");
+  has(pipeline, "Contradiction gate (after APPLY_ANSWERS)");
+  has(pipeline, "INIT_ARCHITECTURE_QUESTION_REQUIRED");
+  has(pipeline, "INIT_CONTRADICTION_QUESTION_REQUIRED");
+  has(pipeline, "never silently resolve a contradiction even if the user already selected an architecture type");
+  has(pipeline, "Pass the user's exact aif-architecture answers");
+  has(pipeline, "never choose architecture silently or pass extra architecture guidance");
+  has(pipeline, "never choose architecture for the user or pass guidance/presets into `aif-architecture`");
+});
+
+test("planner: scope fidelity forbids inventing features from architecture examples", () => {
+  has(planner, "### Scope Fidelity (user request wins)");
+  has(planner, "Code examples, example class/domain names, and illustrative modules inside ARCHITECTURE.md are NOT features to implement");
+  has(planner, "For an unspecified simple request like \"create a simple C++ CMake project using C++17\", plan the minimal hello-world executable");
+  has(planner, "never invent calculator/math/demo modules or extra layers just because the architecture lists them");
+  has(planner, "every planned source file must have a clear user-request justification");
+  has(planner, "minimal single-source layout: `CMakeLists.txt` + ONE `src/main.cpp`");
+  has(planner, "Do NOT add `greeting.{hpp,cpp}`, `utils.*`");
+  has(planner, "A research clarification option cannot expand user scope or override minimality");
+});
+
+test("researcher: scope fidelity does not promote illustrative architecture modules", () => {
+  has(researcher, "### Scope Fidelity (user request wins)");
+  has(researcher, "Treat `.ai-factory/ARCHITECTURE.md` examples, Folder Structure/Code Examples, and illustrative modules");
+  has(researcher, "recommend the minimal layout: `CMakeLists.txt` + ONE `src/main.cpp`");
+  has(researcher, "never describe `src/main.cpp` + `src/greeting.{hpp,cpp}` as a \"2-file layout\"");
 });
 
 test("init: required context files cannot be waived by prior PLAN.md or well-defined task", () => {
@@ -121,12 +177,12 @@ test("agent prompts include dynamic-import guards; reviewer/implementer efficien
   has(reviewer, "Do not launch speculative Release/NDEBUG or alternate build-directory experiments");
   has(implementer, "Efficient Code Mode:");
 });
-test("syntax guards exist in all stage prompts and pipeline helper rule", () => {
-  has(pipeline, "Deterministic stage tool + helpers");
-  has(pipeline, "never paste or redefine the legacy stage-runner JS");
+test("syntax guards exist in all stage prompts and pipeline stage-tool rule", () => {
+  has(pipeline, "Deterministic stage tool");
+  has(pipeline, "there are NO automatic global helper functions");
   has(pipeline, "await tools.pipeline_stage({ stage:");
-  has(pipeline, "initContext()");
-  has(pipeline, "never paste or redefine");
+  has(pipeline, "never append helper expression text");
+  has(pipeline, "Bun.file(path).text()");
   for (const [name, txt] of [["init", init], ["researcher", researcher], ["reviewer", reviewer]]) {
     assert.match(txt, /Syntax guard/i, name);
     assert.match(txt, /never paste (raw )?shell (commands )?as the program body/i, name);
@@ -193,17 +249,20 @@ test("pipeline stage inputs are compact, branch/VCS-free, deduplicated, and mode
   has(pipeline, "ONE compact DEDUPLICATED answers list");
   has(pipeline, "omit branch/VCS");
   has(pipeline, "never append helper expression text");
-  has(pipeline, "Include `await initContext(await read(\"init\"))` (Effective Context Summary only)");
+  has(pipeline, "Include the Init Effective Context Summary only (omit VCS & Branch Assessment, STAGE SUMMARY, and WORK LOG)");
   has(pipeline, "Effective Context Summary only (never VCS & Branch Assessment/init Stage Summary/Work Log)");
 });
 
 
 test("pipeline: wrapper housekeeping failures cannot discard a completed stage result", () => {
+  has(pipeline, "Wrapper warnings:");
+  has(pipeline, "ARTIFACT_WRITE_FAILED");
+  has(pipeline, "TIMINGS_WRITE_FAILED");
   has(pipeline, "REPORT_PATH_ABS_FAILED");
   has(pipeline, "TIMINGS_READ_FAILED");
   has(pipeline, "RESEARCH_ARTIFACT_CHECK_FAILED");
   has(pipeline, "never discard the subagent's result");
-  has(pipeline, "try {\n    if (!resetTimings && (await Bun.file(timingsPath).exists())) {");
+  has(readConfigFile("plugins/pipeline-controller.js"), "if (!resetTimings && await exists(timingsAbs)) {");
 });
 
 test("pipeline declares always-run non-negotiable protocol and timeout guidance", () => {
@@ -236,6 +295,20 @@ test("implementer: full project read/write freedom, transient-permission fallbac
   assert.match(implementer, /action: shell\n\s+resource: "git \*"\n\s+effect: deny/);
   assert.match(implementer, /action: shell\n\s+resource: "hg \*"\n\s+effect: deny/);
 });
+test("init: performance discipline batches work, bounds skill reads, avoids full re-reads, and uses helper for config", () => {
+  has(init, "### Performance Discipline (local models — optimize turns, input, output)");
+  has(init, "**ASSESS_ONLY = one batched `execute`:**");
+  has(init, "keep total question-harvest skill slice text under ~15 KB");
+  has(init, "never read a SKILL.md end-to-end");
+  has(init, "**APPLY_ANSWERS = reuse, copy, batch:**");
+  has(init, "do not repeat workspace/VCS discovery (use prompt answers)");
+  has(init, "never emit/paste the 12.9 KB `config-template.yaml` through the model");
+  has(init, "**No full re-reads after writing:**");
+  has(init, "verify files/staging with one batched targeted `ls`");
+  has(init, "**Compact output:**");
+  assert.ok(Buffer.byteLength(init, "utf8") < 19000, "init prompt should stay compact (<19 KB)");
+});
+
 test("init and researcher read only targeted sections and skip stale artifacts", () => {
   has(init, "Read skill files surgically — never dump whole skills");
   has(init, "grep -n 'Step 1.3' .opencode/skills/aif-plan/SKILL.md | head -5");

@@ -2,11 +2,12 @@
 // Stage Summaries/artifacts itself, and enforces stage/research/init/preferences/commit gates.
 import fsp from "node:fs/promises";
 import pathmod from "node:path";
+import crypto from "node:crypto";
 
 const STAGES = ["init", "researcher", "planner", "implementer", "reviewer"];
 const states = new Map();
-const summaryStart = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?(?:\d+[.)][ \t]*)?(?:\*\*)?STAGE SUMMARY\b:?[ \t]*(?:\*\*)?[ \t]*(?:\n|$)/i;
-const workLogStart = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?(?:\d+[.)][ \t]*)?(?:\*\*)?WORK\s+LOG\b[^\n]*(?:\n|$)/i;
+const summaryStart = /(?:^|\n)[ \t]*(?:[-*+][ \t]+)?(?:#{1,6}[ \t]*)?(?:\*\*|__)?(?:\d+[.)][ \t]*)?STAGE SUMMARY\b(?:\*\*|__)?[ \t]*:?[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*(?:\n|$)/i;
+const workLogStart = /(?:^|\n)[ \t]*(?:[-*+][ \t]+)?(?:#{1,6}[ \t]*)?(?:\*\*|__)?(?:\d+[.)][ \t]*)?WORK\s+LOG\b[^\n]*(?:\n|$)/i;
 
 function getState(sessionID) {
   let s = states.get(sessionID);
@@ -16,6 +17,11 @@ function getState(sessionID) {
       initStatus: "",
       initNeedsApply: false,
       initApplyDone: false,
+      initApplyAttempted: false,
+      initArchitecturePending: false,
+      initArchitectureAsked: false,
+      initContradictionPending: false,
+      initContradictionAsked: false,
       initPreferencesPending: false,
       initPreferencesAsked: false,
       researchDecision: "",
@@ -97,6 +103,25 @@ function parseSummaryParts(text) {
 function summaryStatus(summary) {
   const m = /^[ \t-]*Status\s*:\s*([^\n]+)/im.exec(summary || "");
   return m ? m[1].trim() : "";
+}
+
+function isNoneValue(value) {
+  return /^(?:none|n\/a|no|no contradictions|resolved|none\.?)\b/i.test(String(value || "").trim());
+}
+
+function unresolvedContradictions(summary) {
+  const text = String(summary || "");
+  const line = /(?:^|\n)[ \t-]*(?:\*\*)?Contradictions?(?:\*\*)?\s*:\s*([^\n]*)/i.exec(text);
+  if (line) {
+    const val = line[1].trim();
+    return val && !isNoneValue(val) ? val : "";
+  }
+  const heading = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?Contradictions?(?:\*\*)?[ \t]*:?[ \t]*(?:\n|$)([\s\S]*?)(?=\n[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?(?:STAGE SUMMARY|WORK LOG|Questions|Defaults)\b|$)/i.exec(text);
+  if (heading) {
+    const val = heading[1].trim();
+    return val && !isNoneValue(val) ? val : "";
+  }
+  return "";
 }
 
 async function exists(p) {
@@ -189,10 +214,27 @@ async function runStage(ctx, input, context) {
   }
 
   let artifactContent = text;
+  let researchMetadata = null;
   if (stage === "researcher") {
     const researchAbs = pathmod.join(root, ".ai-factory", "RESEARCH.md");
     if (await exists(researchAbs)) {
       artifactContent = "**Full research report:** [.ai-factory/RESEARCH.md](" + researchAbs + ")\n\n" + text;
+      try {
+        const researchText = await readIfExists(researchAbs);
+        if (researchText) {
+          const markers = /<!-- aif:active-summary:start -->([\s\S]*?)<!-- aif:active-summary:end -->/.exec(researchText);
+          if (markers) {
+            const normalized = markers[1].replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/).map(line => line.replace(/[ \t]+$/, "")).join("\n").replace(/\n+$/, "") + "\n";
+            const sha256 = crypto.createHash("sha256").update(normalized, "utf8").digest("hex");
+            const updated = ((researchText.match(/^Updated:\s*(.*)$/m) || [])[1] || "").trim();
+            researchMetadata = { updated, sha256, summary: normalized };
+          } else {
+            warnings.push("RESEARCH_ACTIVE_SUMMARY_MISSING: .ai-factory/RESEARCH.md has no aif Active Summary markers");
+          }
+        }
+      } catch (e) {
+        warnings.push("RESEARCH_METADATA_FAILED: " + String((e && e.message) || e));
+      }
     } else {
       artifactContent = "**Full research report:** missing (`.ai-factory/RESEARCH.md` was not written)\n\n" + text;
     }
@@ -226,9 +268,12 @@ async function runStage(ctx, input, context) {
   if (stage === "planner" && workLogBody) {
     workLogBody = workLogBody.replace(/(?:^|\n)[ \t]*(?:[*`_]*)?PLAN_(?:READY|BLOCKED)\b[^\n]*\s*$/i, "").trim();
   }
-  const result = buildSummaryResult(stage, text, artifactAbs, artifact, artifactContent, duration, elapsedSeconds, workLogBody, parts.summaryBody);
+  let result = buildSummaryResult(stage, text, artifactAbs, artifact, artifactContent, duration, elapsedSeconds, workLogBody, parts.summaryBody);
+  if (researchMetadata) {
+    result = "RESEARCH_METADATA: Updated=" + researchMetadata.updated + " | SHA256=" + researchMetadata.sha256 + "\n" + result;
+  }
   if (warnings.length) console.log("=== [" + stage + "] warnings ===\n" + warnings.join("\n"));
-  return { result, summaryBody: parts.summaryBody, workLogBody, warnings, elapsedSeconds, duration, hasSummary: parts.hasSummary };
+  return { result, summaryBody: parts.summaryBody, workLogBody, warnings, elapsedSeconds, duration, hasSummary: parts.hasSummary, researchMetadata };
 }
 
 function recordStageResult(state, stage, input, result) {
@@ -237,13 +282,31 @@ function recordStageResult(state, stage, input, result) {
     state.initSeen = true;
     state.initStatus = status;
     const isApply = /APPLY_ANSWERS/i.test(input.prompt || "");
+    const body = result.summaryBody || "";
+    const contradictions = unresolvedContradictions(body);
+    if (isApply) state.initApplyAttempted = true;
     if (status.includes("NEEDS_INPUT")) {
       state.initNeedsApply = true;
       state.initApplyDone = false;
+      if (!state.initArchitectureAsked) state.initArchitecturePending = true;
+      if (contradictions) {
+        state.initContradictionPending = true;
+        state.initContradictionAsked = false;
+      }
     } else if (status.includes("READY")) {
-      if (isApply || state.initNeedsApply) {
+      if (contradictions) {
+        state.initNeedsApply = true;
+        state.initApplyDone = false;
+        state.initStatus = "NEEDS_INPUT (contradictions unresolved)";
+        state.initContradictionPending = true;
+        state.initContradictionAsked = false;
+      } else if (isApply || state.initNeedsApply) {
         state.initApplyDone = true;
         state.initNeedsApply = false;
+        state.initArchitecturePending = false;
+        state.initArchitectureAsked = false;
+        state.initContradictionPending = false;
+        state.initContradictionAsked = false;
       }
     }
     if (status.includes("NEEDS_INPUT") || status.includes("READY")) state.initPreferencesPending = true;
@@ -253,8 +316,9 @@ function recordStageResult(state, stage, input, result) {
     state.planReady = status.includes("PLAN_READY");
   } else if (stage === "implementer") {
     state.implementCompleted = true;
-    if (state.reviewFixPending) {
+    if (state.reviewFixPending || state.reviewApproved) {
       state.reviewFixPending = false;
+      state.reviewApproved = false;
       state.reviewRereviewPending = true;
     }
   } else if (stage === "reviewer") {
@@ -277,10 +341,20 @@ function recordStageResult(state, stage, input, result) {
 function validateStagePreconditions(state, stage, input) {
   const promptText = String(input && input.prompt || "").trim();
   if (!promptText) throw new Error("STAGE_PROMPT_REQUIRED: pipeline_stage requires a non-empty dynamic stage prompt for " + stage + ". Do not call pipeline_stage on a completed stage to obtain artifacts; read artifact files with Bun.file(path).text() instead.");
-  if (stage === "init") return;
+  if (stage === "init") {
+    if (/APPLY_ANSWERS/i.test(promptText)) {
+      if (state.initArchitecturePending && !state.initArchitectureAsked) {
+        throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: Ask the user the aif-architecture questions (base pattern plus applicable variant/style/alignment policy with options) via question and wait for the answer before running init APPLY_ANSWERS.");
+      }
+      if (state.initContradictionPending && !state.initContradictionAsked) {
+        throw new Error("INIT_CONTRADICTION_QUESTION_REQUIRED: Context contradictions were reported. Ask the user the contradiction resolution question (align/simplify/revise) and wait for the answer before running init APPLY_ANSWERS.");
+      }
+    }
+    return;
+  }
   if (!state.initSeen) throw new Error("INIT_REQUIRED: Run the init stage before " + stage + ".");
   if (state.initNeedsApply && !state.initApplyDone) {
-    throw new Error("INIT_APPLY_REQUIRED: Init reported NEEDS_INPUT. Run init with Mode: APPLY_ANSWERS first.");
+    throw new Error("INIT_APPLY_REQUIRED: Init reported NEEDS_INPUT (unresolved context/preferences/contradictions). Ask any pending Init Clarification Gate architecture/preference/contradiction question, then run init with Mode: APPLY_ANSWERS first.");
   }
   if (state.initPreferencesPending && !state.initPreferencesAsked) {
     throw new Error("INIT_PREFERENCES_REQUIRED: Ask the Plan Preference Questions (including Tests policy, Logging, Documentation, Commit strategy, Methodology) and wait for the user's answers before " + stage + ".");
@@ -314,9 +388,6 @@ function validateStagePreconditions(state, stage, input) {
     if (!state.implementCompleted) throw new Error("IMPLEMENT_REQUIRED: Run implementer before reviewer.");
     if (state.reviewApproved) throw new Error("REVIEW_ALREADY_APPROVED: Reviewer already approved this implementation. Proceed to the Commit Gate; do not re-run reviewer.");
   }
-  if (stage === "implementer" && state.reviewRereviewPending) {
-    // Re-implementation while waiting for reviewer re-review is allowed only as the requested fix flow; reset rereview pending when implementer result records.
-  }
 }
 
 function questionSummary(questions) {
@@ -338,6 +409,16 @@ function questionHasTestsPolicy(questions) {
   return /test/i.test(s);
 }
 
+function questionHasArchitectureQuestion(questions) {
+  const s = questionSummary(questions);
+  return /architect/i.test(s) && /Layered Architecture|Structured Modules|Explicit Architecture|Microservices|architecture pattern|architecture type|pattern token|layers|structured/i.test(s);
+}
+
+function questionHasContradictionQuestion(questions) {
+  const s = questionSummary(questions);
+  return /contradict/i.test(s) && /align|simplify|revise|resolve|update .*DESCRIPTION|architecture choice/i.test(s);
+}
+
 function selectedAnswers(resultTextValue) {
   const out = [];
   const re = /="([^"]*)"/g;
@@ -356,7 +437,11 @@ function selectedResearchDecision(resultTextValue) {
 
 function nextRequiredAction(state) {
   if (!state.initSeen) return "init";
-  if (state.initNeedsApply && !state.initApplyDone) return "init APPLY_ANSWERS";
+  if (state.initNeedsApply && !state.initApplyDone) {
+    if (state.initContradictionPending && !state.initContradictionAsked) return "Init contradiction resolution question";
+    if (state.initArchitecturePending && !state.initArchitectureAsked) return "Init Clarification Gate question";
+    return "init APPLY_ANSWERS";
+  }
   if (state.initPreferencesPending && !state.initPreferencesAsked) return "Init Clarification Gate question";
   if (!state.researchDecision) return "Research stage question";
   if (state.researchDecision === "run" && !state.researchCompleted) return "researcher";
@@ -385,7 +470,7 @@ const PipelineController = async (ctx) => {
             type: "object",
             properties: {
               stage: { type: "string", enum: STAGES },
-              prompt: { type: "string", description: "Short dynamic stage prompt (same content/helpers as the stage prompt requires; interpolate helper results before passing)." },
+              prompt: { type: "string", description: "Short dynamic stage prompt (same content the stage prompt requires; interpolate dynamic values before passing)." },
               resetTimings: { type: "boolean", description: "True only for the first init stage run of a new pipeline task." }
             },
             required: ["stage", "prompt"],
@@ -430,19 +515,19 @@ const PipelineController = async (ctx) => {
               const matches = Array.from(code.matchAll(/command\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/g));
               const cmds = matches.map((m) => String(m[1] ?? m[2] ?? m[3] ?? "").replace(/\\n/g, " ").trim()).filter(Boolean);
               if (cmds.length === 0) {
-                throw new Error("PIPELINE_PROTOCOL_VIOLATION: Do not run project/build/shell commands directly. Use only literal allowed VCS/status shell commands (git/hg/pwd/shasum) or run a stage via tools.pipeline_stage.");
+                throw new Error("PIPELINE_PROTOCOL_VIOLATION: Do not run project/build/shell commands directly. Use only literal allowed VCS/status shell commands (git/hg/pwd) or run a stage via tools.pipeline_stage.");
               }
               for (const cmd of cmds) {
-                if (!/^(?:git\b|hg\b|pwd\s*$|shasum\b|sha256sum\b)/.test(cmd)) {
+                if (!/^(?:git\b|hg\b|pwd\s*$)/.test(cmd)) {
                   throw new Error("PIPELINE_PROTOCOL_VIOLATION: Do not run project/build/shell commands yourself (attempted: " + cmd.slice(0, 120) + "), even for simple tasks. Start with init via tools.pipeline_stage({ stage: \"init\", prompt, resetTimings: true }) inside execute and let the stage agents do the work.");
                 }
               }
             }
             const stageCall = extractStageCall(code);
             const next = nextRequiredAction(state);
-            if (!stageCall && next && next !== "Init Clarification Gate question" && next !== "Research stage question") {
+            if (!stageCall && next && !/question$/i.test(next)) {
               const branchAllowed = /(?:git\s+(?:checkout\s+-b|branch\s+--list|check-ref-format|branch\s+--show-current|rev-parse)|hg\s+(?:branch|branches|root))/.test(code);
-              const utilAllowed = /tools\.shell\s*\(\s*\{\s*command\s*:\s*["'`](?:pwd|shasum|sha256sum)/.test(code);
+              const utilAllowed = /tools\.shell\s*\(\s*\{\s*command\s*:\s*["'`]pwd/.test(code);
               if (!branchAllowed && !utilAllowed) {
                 throw new Error("NEXT_STAGE_REQUIRED: Next required pipeline step is " + next + ". Do not fabricate a Stage Summary or skip stages. Run it via tools.pipeline_stage({ stage: ..., prompt: ..., resetTimings: false }) or its required question first, then continue.");
               }
@@ -453,6 +538,16 @@ const PipelineController = async (ctx) => {
             if (state.initPreferencesPending && !state.initPreferencesAsked) {
               if (!questionHasTestsPolicy(questions)) {
                 throw new Error("INIT_PREFERENCES_REQUIRED: The Plan Preference Questions question must include the Tests policy (Yes/No) along with Logging, Documentation, Commit strategy, and Methodology.");
+              }
+            }
+            if (state.initArchitecturePending && !state.initArchitectureAsked) {
+              if (!questionHasArchitectureQuestion(questions)) {
+                throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: The Init Clarification Gate question must include the aif-architecture questions with options: base pattern (Layered Architecture, Structured Modules, Explicit Architecture, Microservices) plus applicable variant/style/alignment policy; never choose architecture silently.");
+              }
+            }
+            if (state.initContradictionPending && !state.initContradictionAsked) {
+              if (!questionHasContradictionQuestion(questions)) {
+                throw new Error("INIT_CONTRADICTION_QUESTION_REQUIRED: The question must quote the context contradictions and offer resolution options (align implementation to the selected architecture and update DESCRIPTION/RULES, simplify/replace architecture to match DESCRIPTION, revise architecture choice).");
               }
             }
             if (isResearchQuestion(questions)) {
@@ -477,6 +572,12 @@ const PipelineController = async (ctx) => {
             const answerText = resultText(event.result);
             if (state.initPreferencesPending && !state.initPreferencesAsked && questionHasTestsPolicy(questions)) {
               state.initPreferencesAsked = true;
+            }
+            if (state.initArchitecturePending && !state.initArchitectureAsked && questionHasArchitectureQuestion(questions)) {
+              state.initArchitectureAsked = true;
+            }
+            if (state.initContradictionPending && !state.initContradictionAsked && questionHasContradictionQuestion(questions)) {
+              state.initContradictionAsked = true;
             }
             if (isResearchQuestion(questions)) {
               const decision = selectedResearchDecision(answerText);

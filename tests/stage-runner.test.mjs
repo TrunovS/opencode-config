@@ -65,6 +65,15 @@ test("researcher missing ARTIFACT reports missing link rather than fabricating",
   } finally { await cleanup(r.workdir); }
 });
 
+test("stage runner parses bulleted/bold STAGE SUMMARY and WORK LOG labels", async () => {
+  const final = "STAGE SUMMARY ...\n\n- **STAGE SUMMARY:**\n  - Status: RESEARCH_READY\n  - Options: 1 — A\n\n- **WORK LOG:**\n  - ran checks";
+  const r = await runStage({ stage: "researcher", agentText: final });
+  assert.match(r.out, /- Status: RESEARCH_READY/);
+  assert.match(r.out, /- ran checks/);
+  assert.doesNotMatch(r.out, /STAGE SUMMARY missing from stage result/);
+  assert.doesNotMatch(r.out, /WORK LOG missing from stage result/);
+});
+
 test("missing STAGE SUMMARY uses clean fallback and still includes Work Log", async () => {
   const r = await runStage({ stage: "init", agentText: "Some prose only.\n\nWORK LOG:\n- step one\n- step two" });
   try {

@@ -11,13 +11,8 @@ export function readConfigFile(rel) {
 }
 
 function extractStageRunner() {
-  const md = readConfigFile("agents/pipeline.md");
-  const start = md.indexOf("  ```js\n");
-  if (start < 0) throw new Error("stage runner block not found");
-  const bodyStart = start + "  ```js\n".length;
-  const end = md.indexOf("  ```", bodyStart);
-  if (end < 0) throw new Error("stage runner end fence not found");
-  return md.slice(bodyStart, end).split("\n").map(line => line.startsWith("  ") ? line.slice(2) : line).join("\n");
+  // Legacy stage runner is kept only as a test fixture; runtime uses plugins/pipeline-controller.js.
+  return readConfigFile("tests/fixtures/legacy-stage-runner.js");
 }
 
 export async function makeWorkdir(files = {}) {

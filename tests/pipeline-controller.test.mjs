@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import plugin from "../plugins/pipeline-controller.js";
 
 function makeReply(status) {
@@ -19,6 +20,54 @@ STAGE SUMMARY:
 WORK LOG:
 - test step`;
 }
+
+function makeInitReply(status, { contradictions = "None", missing = "None", extra = "" } = {}) {
+  return `INIT_STATUS: ${status}
+
+Effective Context Summary
+- Project: test
+${extra}
+
+STAGE SUMMARY:
+- Status: ${status}
+- Mode: ASSESS_ONLY|APPLY_ANSWERS
+- Files changed: None
+- Missing/Incomplete: ${missing}
+- Architecture Questions: Layered Architecture / Structured Modules / Explicit Architecture / Microservices; applicable variant/style/alignment policy
+- Contradictions: ${contradictions}
+- Questions: Architecture pattern; Tests policy; Logging; Documentation; Commit strategy; Methodology
+- Defaults: Tests Yes; Layered Architecture (if recommended by skill)
+- Preferences: None
+- VCS: none | Branch: n/a | Tree: n/a | Suggested branch: n/a
+- Context: test
+
+WORK LOG:
+- test step`;
+}
+
+const ARCH_OPTION_LABELS = ["Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices"];
+
+function combinedQuestion() {
+  return [{
+    header: "Setup, Architecture & Preferences",
+    question: "Choose the architecture pattern: Layered Architecture, Structured Modules, Explicit Architecture, or Microservices, plus applicable variant, style, and alignment policy. Tests policy? Logging level? Documentation policy? Commit strategy? Methodology?",
+    options: [
+      ...ARCH_OPTION_LABELS.map(label => ({ label })),
+      { label: "Tests: Yes (Recommended)" },
+      { label: "Tests: No" }
+    ]
+  }];
+}
+
+const CONTRADICTION_QUESTION = [{
+  header: "Contradiction resolution",
+  question: 'Resolve the quoted contradictions: "DESCRIPTION.md says keep flat" vs "ARCHITECTURE.md mandates Structured Modules". Choose how to resolve them.',
+  options: [
+    { label: "Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)" },
+    { label: "Simplify/replace architecture to match DESCRIPTION" },
+    { label: "Revise architecture choice" }
+  ]
+}];
 
 let harnessSeq = 0;
 
@@ -117,22 +166,26 @@ test("pipeline_stage runs init subagent, writes artifact/timings, returns STAGE 
   } finally { await h.cleanup(); }
 });
 
-test("controller enforces init APPLY_ANSWERS, preferences, research, plan, and implement sequence", async () => {
+test("controller enforces init architecture questions, APPLY_ANSWERS, preferences, research, plan, and implement sequence", async () => {
   let initStatus = "NEEDS_INPUT";
-  const h = await makeHarness({ reply: (stage) => makeReply(stage === "init" ? initStatus : stage === "planner" ? "PLAN_READY" : stage === "researcher" ? "RESEARCH_READY" : stage === "reviewer" ? "APPROVED" : "COMPLETE") });
+  const h = await makeHarness({ reply: (stage) => stage === "init" ? makeInitReply(initStatus) : makeReply(stage === "planner" ? "PLAN_READY" : stage === "researcher" ? "RESEARCH_READY" : stage === "reviewer" ? "APPROVED" : "COMPLETE") });
   try {
-    // init ASSESS_ONLY returns NEEDS_INPUT
+    // init ASSESS_ONLY returns NEEDS_INPUT with Contradictions: None
     await h.runStage("init", "Mode: ASSESS_ONLY", true);
     // later stages blocked until APPLY_ANSWERS + preferences
     await assert.rejects(() => h.runStage("planner", "plan"), /INIT_APPLY_REQUIRED/);
+    // APPLY_ANSWERS is blocked before architecture questions are asked
+    await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Architecture: Layered"), /INIT_ARCHITECTURE_QUESTION_REQUIRED/);
     // preferences question must include tests policy
     await assert.rejects(() => h.questionBefore([{ header: "Setup", question: "Logging level?", options: [{ label: "info" }] }]), /INIT_PREFERENCES_REQUIRED/);
-    const prefQ = [{ header: "Setup & Preferences", question: "Tests policy? Also logging, docs, commit, methodology", options: [{ label: "Tests: Yes" }] }];
+    // a tests-only question without architecture choices is rejected
+    await assert.rejects(() => h.questionBefore([{ header: "Setup & Preferences", question: "Tests policy? Also logging, docs, commit, methodology", options: [{ label: "Tests: Yes" }] }]), /INIT_ARCHITECTURE_QUESTION_REQUIRED/);
+    const prefQ = combinedQuestion();
     await h.questionBefore(prefQ);
-    await h.questionAfter(prefQ, 'User has answered your questions: "Tests policy?"="Tests: Yes".');
-    // APPLY_ANSWERS returns READY
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: Yes".');
+    // Contradictions: None must not trigger a contradiction gate; APPLY_ANSWERS returns READY
     initStatus = "READY";
-    const apply = await h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Tests=Yes", false);
+    const apply = await h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Layered Architecture; Tests=Yes", false);
     assert.match(apply.content, /- Status: READY/);
     const applyArtifact = await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-init.md"), "utf8");
     assert.match(applyArtifact, /INIT_STATUS: READY/);
@@ -153,15 +206,76 @@ test("controller enforces init APPLY_ANSWERS, preferences, research, plan, and i
   } finally { await h.cleanup(); }
 });
 
+test("controller enforces contradiction resolution after APPLY_ANSWERS and rejects READY with unresolved contradictions", async () => {
+  let initReply = makeInitReply("NEEDS_INPUT");
+  const h = await makeHarness({ reply: (stage) => stage === "init" ? initReply : makeReply("COMPLETE") });
+  try {
+    await h.runStage("init", "Mode: ASSESS_ONLY", true);
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ);
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Structured Modules"; "Tests policy?"="Tests: Yes".');
+    // APPLY_ANSWERS reports context contradictions; controller requires user resolution first
+    initReply = makeInitReply("NEEDS_INPUT", {
+      contradictions: '"DESCRIPTION.md says keep flat" vs "ARCHITECTURE.md mandates Structured Modules Services/Models"'
+    });
+    const apply1 = await h.runStage("init", "Mode: APPLY_ANSWERS. Architecture: Structured Modules", false);
+    assert.match(apply1.content, /Contradictions: "DESCRIPTION\.md says keep flat"/);
+    await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Resolve by aligning"), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
+    // question without contradiction resolution options is rejected
+    await assert.rejects(() => h.questionBefore([{ header: "Setup", question: "Tests policy?", options: [{ label: "Tests: Yes" }] }]), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
+    await assert.rejects(() => h.questionBefore([{ header: "Contradiction", question: "There are contradictions", options: [{ label: "OK" }] }]), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
+    await h.questionBefore(CONTRADICTION_QUESTION);
+    await h.questionAfter(CONTRADICTION_QUESTION, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
+    // READY returned while still listing unresolved contradictions is not accepted as READY
+    initReply = makeInitReply("READY", {
+      contradictions: '"DESCRIPTION.md says keep flat" vs "ARCHITECTURE.md mandates Structured Modules Services/Models"'
+    });
+    const apply2 = await h.runStage("init", "Mode: APPLY_ANSWERS. Resolution: Align architecture and update DESCRIPTION/RULES", false);
+    assert.match(apply2.content, /Contradictions: "DESCRIPTION\.md says keep flat"/);
+    await assert.rejects(() => h.runStage("planner", "plan"), /INIT_APPLY_REQUIRED/);
+    await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Applied"), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
+    // ask resolution again, then a clean APPLY_ANSWERS READY clears the gates
+    await h.questionBefore(CONTRADICTION_QUESTION);
+    await h.questionAfter(CONTRADICTION_QUESTION, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
+    initReply = makeInitReply("READY");
+    await h.runStage("init", "Mode: APPLY_ANSWERS. Resolution applied; contradictions resolved", false);
+    await assert.rejects(() => h.runStage("planner", "plan"), /RESEARCH_QUESTION_REQUIRED/);
+  } finally { await h.cleanup(); }
+});
+
+test("controller returns RESEARCH_METADATA from canonical Active Summary for researcher", async () => {
+  const h = await makeHarness({ reply: (stage) => stage === "init" ? makeInitReply("READY") : makeReply(stage === "researcher" ? "RESEARCH_READY" : "COMPLETE") });
+  try {
+    await h.runStage("init", "Mode: ASSESS_ONLY", true);
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ);
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: Yes".');
+    const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research (Recommended)" }, { label: "Skip research" }] }];
+    await h.questionBefore(researchQ);
+    await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Run research (Recommended)".');
+    await fs.mkdir(path.join(h.root, ".ai-factory"), { recursive: true });
+    const research = "# Research\n\nUpdated: 2026-12-24 10:00\nStatus: active\n\n## Active Summary (input for /aif-plan)\n<!-- aif:active-summary:start -->\nTopic: Test topic  \nGoal: Test goal\n<!-- aif:active-summary:end -->\n\n## Sessions\n";
+    await fs.writeFile(path.join(h.root, ".ai-factory/RESEARCH.md"), research, "utf8");
+    const out = await h.runStage("researcher", "research");
+    const expected = "\nTopic: Test topic\nGoal: Test goal\n";
+    const sha = crypto.createHash("sha256").update(expected, "utf8").digest("hex");
+    assert.match(out.content, new RegExp("^RESEARCH_METADATA: Updated=2026-12-24 10:00 \\| SHA256=" + sha + "\\nSTAGE: researcher \\|"));
+    const artifact = await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-researcher.md"), "utf8");
+    assert.match(artifact, /\*\*Full research report:\*\* \[\.ai-factory\/RESEARCH\.md\]\(/);
+    const timings = JSON.parse(await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-timings.json"), "utf8"));
+    assert.equal(timings[timings.length - 1].stage, "researcher");
+  } finally { await h.cleanup(); }
+});
+
 test("controller rejects empty prompts and duplicate researcher/planner calls", async () => {
-  const reply = (stage) => makeReply(stage === "init" ? "READY" : stage === "planner" ? "PLAN_READY" : stage === "researcher" ? "RESEARCH_READY" : "COMPLETE");
+  const reply = (stage) => stage === "init" ? makeInitReply("READY") : makeReply(stage === "planner" ? "PLAN_READY" : stage === "researcher" ? "RESEARCH_READY" : "COMPLETE");
   const h = await makeHarness({ reply });
   try {
     await assert.rejects(() => h.tool.execute({ stage: "init", prompt: "   ", resetTimings: true }, { sessionID: "parent-empty", agent: "pipeline" }), /STAGE_PROMPT_REQUIRED/);
     await h.runStage("init", "Mode: ASSESS_ONLY", true);
-    const prefQ = [{ header: "Setup", question: "Tests policy? Logging? Docs? Commit? Methodology?", options: [{ label: "Tests: Yes" }] }];
+    const prefQ = combinedQuestion();
     await h.questionBefore(prefQ);
-    await h.questionAfter(prefQ, 'User has answered your questions: "Tests policy?"="Tests: Yes".');
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: Yes".');
     const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research" }, { label: "Skip research" }] }];
     await h.questionBefore(researchQ);
     await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Run research".');
@@ -175,11 +289,12 @@ test("controller rejects empty prompts and duplicate researcher/planner calls", 
 });
 
 test("controller skips researcher when user chose Skip research and allows planner", async () => {
-  const h = await makeHarness({ reply: () => makeReply("READY") });
+  const h = await makeHarness({ reply: (stage) => stage === "init" ? makeInitReply("READY") : makeReply("COMPLETE") });
   try {
     await h.runStage("init", "Mode: ASSESS_ONLY", true);
-    await h.questionBefore([{ header: "Setup", question: "Tests policy? Logging? Docs? Commit? Methodology?", options: [{ label: "Tests: Yes" }] }]);
-    await h.questionAfter([{ header: "Setup", question: "Tests policy? Logging? Docs? Commit? Methodology?", options: [{ label: "Tests: Yes" }] }], 'User has answered your questions: "Tests policy?"="Tests: Yes".');
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ);
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Structured Modules"; "Tests policy?"="Tests: Yes".');
     const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research" }, { label: "Skip research (Recommended)" }] }];
     await h.questionBefore(researchQ);
     await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Skip research (Recommended)".');
@@ -244,15 +359,15 @@ test("controller blocks direct write/edit and non-VCS shell bypass attempts with
 test("controller enforces reviewer changes -> implementer fix -> reviewer re-review -> commit approval", async () => {
   let reviewerCalls = 0;
   const h = await makeHarness({ reply: (stage) => {
-    if (stage === "init") return makeReply("READY");
+    if (stage === "init") return makeInitReply("READY");
     if (stage === "planner") return makeReply("PLAN_READY");
     if (stage === "reviewer") { reviewerCalls++; return makeReply(reviewerCalls === 1 ? "CHANGES_REQUIRED" : "APPROVED"); }
     return makeReply("COMPLETE");
   } });
   try {
     await h.runStage("init", "Mode: ASSESS_ONLY", true);
-    const prefQ = [{ header: "Setup", question: "Tests policy? Logging? Docs? Commit? Methodology?", options: [{ label: "Tests: No" }] }];
-    await h.questionBefore(prefQ); await h.questionAfter(prefQ, 'User has answered your questions: "Tests policy?"="Tests: No".');
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ); await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Explicit Architecture"; "Tests policy?"="Tests: No".');
     const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research" }, { label: "Skip research" }] }];
     await h.questionBefore(researchQ); await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Skip research".');
     await h.runStage("planner", "plan");
@@ -266,6 +381,47 @@ test("controller enforces reviewer changes -> implementer fix -> reviewer re-rev
     await h.runStage("reviewer", "review 2");
     assert.equal(reviewerCalls, 2);
     // reviewer approved -> commit gate execute allowed (non-stage status check)
+    await assert.doesNotReject(() => h.executeBefore('const r = await tools.shell({ command: "git status --short" });'));
+  } finally { await h.cleanup(); }
+});
+
+test("pipeline controller parses bulleted/bold SUMMARY and WORK LOG labels", async () => {
+  const text = "INIT_STATUS: READY\n\n- **STAGE SUMMARY:**\n  - Status: READY\n  - Missing/Incomplete: None\n\n- **WORK LOG:**\n  - did the work";
+  const h = await makeHarness({ reply: text });
+  try {
+    const run = await h.runStage("init", "Mode: ASSESS_ONLY", true);
+    assert.match(run.content, /- Status: READY/);
+    assert.match(run.content, /- did the work/);
+    assert.doesNotMatch(run.content, /STAGE SUMMARY missing from stage result/);
+    assert.doesNotMatch(run.content, /WORK LOG missing from stage result/);
+  } finally { await h.cleanup(); }
+});
+
+test("controller allows reviewer re-review after implementer fixes approved-review recommendations", async () => {
+  let reviewerCalls = 0;
+  const h = await makeHarness({ reply: (stage) => {
+    if (stage === "init") return makeInitReply("READY");
+    if (stage === "planner") return makeReply("PLAN_READY");
+    if (stage === "reviewer") { reviewerCalls++; return makeReply("APPROVED"); }
+    return makeReply("COMPLETE");
+  } });
+  try {
+    await h.runStage("init", "Mode: ASSESS_ONLY", true);
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ); await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: No".');
+    const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research" }, { label: "Skip research" }] }];
+    await h.questionBefore(researchQ); await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Skip research".');
+    await h.runStage("planner", "plan");
+    await h.runStage("implementer", "impl");
+    await h.runStage("reviewer", "review 1");
+    assert.equal(reviewerCalls, 1);
+    // Direct duplicate reviewer call without an implementer fix stays blocked.
+    await assert.rejects(() => h.runStage("reviewer", "review duplicate"), /REVIEW_ALREADY_APPROVED/);
+    // User chose to send an approved reviewer recommendation to the implementer; approval is stale until re-review.
+    await h.runStage("implementer", "apply approved-review recommendation");
+    await assert.rejects(() => h.executeBefore('const r = await tools.shell({ command: "git status --short" });'), /NEXT_STAGE_REQUIRED/);
+    await h.runStage("reviewer", "review 2");
+    assert.equal(reviewerCalls, 2);
     await assert.doesNotReject(() => h.executeBefore('const r = await tools.shell({ command: "git status --short" });'));
   } finally { await h.cleanup(); }
 });
