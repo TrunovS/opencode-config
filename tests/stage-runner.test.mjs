@@ -20,7 +20,7 @@ test("stage runner returns STAGE header, directive, clickable link, summary and 
   const r = await runStage({ stage: "init", agentText: SUMMARY, files: { ".ai-factory/RESEARCH.md": "# Research\n" } });
   try {
     assert.match(r.out, /^STAGE: init \| elapsedSeconds=\d+ \| duration=/);
-    assert.match(r.out, /ORCHESTRATOR DIRECTIVE: In your next assistant message, you MUST write the Stage Summary/);
+    assert.match(r.out, /ORCHESTRATOR DIRECTIVE: Canonical Stage Summary is written deterministically/);
     assert.match(r.out, /### \[init\] Stage Summary/);
     assert.match(r.out, /\*\*Full report:\*\* \[\.opencode\/pipeline\/pipeline-init\.md\]\(\/.*\/\.opencode\/pipeline\/pipeline-init\.md\)/);
     assert.match(r.out, /\*\*Work Log\*\*/);

@@ -11,17 +11,16 @@ const implementer = readConfigFile("agents/implementer.md");
 
 const has = (txt, s) => assert.ok(txt.includes(s), "missing: " + s);
 
-test("pipeline: Stage Summary is mandatory, verbatim, exact once per stage run, and background-safe", () => {
+test("pipeline: Stage Summary is a deterministic canonical artifact per stage run", () => {
   has(pipeline, "## Core Protocol");
-  has(pipeline, "Stage Summary (required)");
-  has(pipeline, "immediately after a real `STAGE:` result from `pipeline_stage`");
-  has(pipeline, "copy that summary VERBATIM through its `**Work Log**` section");
-  has(pipeline, "Never send a message with only a tool call / empty text after a stage result");
-  has(pipeline, "Exactly once per stage run");
-  has(pipeline, "Each distinct new stage run");
+  has(pipeline, "Stage Summary (deterministic canonical artifact)");
+  has(pipeline, ".opencode/pipeline/pipeline-<stage>-summary.md");
+  has(pipeline, "Do NOT copy, re-render, or repeat the Stage Summary in assistant text");
+  has(pipeline, "One canonical summary per stage run");
   has(pipeline, "background-result");
-  has(pipeline, "ORCHESTRATOR DIRECTIVE");
-  has(pipeline, "A plugin also auto-injects this rule; follow it.");
+  has(pipeline, "Never fabricate");
+  assert.ok(!pipeline.includes("hard-blocks pipeline tool calls"));
+  assert.ok(!pipeline.includes("copy that summary VERBATIM"));
 });
 
 test("pipeline: research always asks user and never auto-starts or auto-skips", () => {
@@ -55,7 +54,7 @@ test("pipeline: VCS branch flow is VCS-agnostic git + hg and commit gate is expl
   has(pipeline, "hg push");
   has(pipeline, "Scratch exclusion & stable context:** NEVER list/stage/commit `.opencode/pipeline/`");
   has(pipeline, "Reviewer Recommendations");
-  has(pipeline, "never re-emit reviewer Stage Summary");
+  has(pipeline, "never paste reviewer findings/Work Log");
 });
 
 test("pipeline: research metadata comes from the controller and deprecated helpers/legacy runner are removed", () => {
@@ -109,6 +108,9 @@ test("pipeline: architecture and contradiction gates are documented with control
 });
 
 test("planner: scope fidelity forbids inventing features from architecture examples", () => {
+  has(planner, "Verification Commands block (required)");
+  has(planner, "## Verification Commands");
+  has(planner, "\`sh\` block");
   has(planner, "### Scope Fidelity (user request wins)");
   has(planner, "Code examples, example class/domain names, and illustrative modules inside ARCHITECTURE.md are NOT features to implement");
   has(planner, "For an unspecified simple request like \"create a simple C++ CMake project using C++17\", plan the minimal hello-world executable");
@@ -204,6 +206,11 @@ test("opencode config pins a working websearch provider (not random)", () => {
 test("init and pipeline always require Plan Preference Questions including tests policy even on READY", () => {
   has(init, "Plan Preference Questions are mandatory in BOTH `READY` and `NEEDS_INPUT` reports");
   has(init, "Always include the Tests policy question");
+  has(init, "Mandatory question set in ASSESS_ONLY (never omit, simplify, or replace)");
+  has(init, "Do NOT substitute custom project questions");
+  has(init, "Even when context files are missing, all aif-architecture questions remain mandatory in ASSESS_ONLY");
+  has(init, "Compactness NEVER shortens required STAGE SUMMARY fields");
+  has(init, "no shorthand like \"Q9–Q16\" or \"see below\"");
   has(init, "A `READY` report that omits Plan Preference Questions (especially tests policy) is invalid");
   has(pipeline, "Preference-questions completeness gate");
   has(pipeline, "including **Tests policy**");
@@ -225,6 +232,7 @@ test("init/pipeline ignore working .ai-factory/.opencode but track stable projec
   has(init, "Stable project context files (must NOT be ignored; must be added to repo)");
   for (const f of ["ARCHITECTURE.md", "DESCRIPTION.md", "RULES.md", "config.yaml", "rules/", "AGENTS.md"]) has(init, f);
   has(init, "Ensure none of these are matched by ignore rules");
+  has(init, "never directory-level `.ai-factory/`");
   has(init, "and \`AGENTS.md\` — with \`git add\` or \`hg add\`");
   has(init, "!.ai-factory/ARCHITECTURE.md");
   has(init, "!.ai-factory/DESCRIPTION.md");
@@ -272,8 +280,8 @@ test("pipeline declares always-run non-negotiable protocol and timeout guidance"
   has(pipeline, "Call the execute tool with timeout: 3600000");
 });
 
-test("pipeline summary guard is a hard gate and init final message must be the full report", () => {
-  has(pipeline, "hard-blocks pipeline tool calls until a visible assistant text part contains the exact summary");
+test("pipeline deterministic Stage Summary protocol and init final message full report", () => {
+  has(pipeline, "the canonical summary file is written deterministically by the controller");
   has(pipeline, "await tools.pipeline_stage({ stage: \"<stage>\"");
   has(pipeline, "controller enforces init first");
   has(init, "Final message rule (mandatory)");
@@ -297,6 +305,14 @@ test("implementer: full project read/write freedom, transient-permission fallbac
 });
 test("init: performance discipline batches work, bounds skill reads, avoids full re-reads, and uses helper for config", () => {
   has(init, "### Performance Discipline (local models — optimize turns, input, output)");
+  has(init, "**Deterministic init fast path:**");
+  has(init, "DETERMINISTIC INIT FAST PATH");
+  has(init, "**Controller `INIT_PREFLIGHT`:**");
+  has(init, "Do NOT re-run git/hg/status/ls/file-exists/skill-presence checks");
+  has(init, "INIT_APPLY_BRIEF: <path>");
+  has(init, "ignorePlan.appendLines");
+  has(init, "do NOT write multi-regex `Promise.all` probe scripts");
+  has(init, "Never use `git add -f`/`hg add -f` to mask ignore-rule mistakes");
   has(init, "**ASSESS_ONLY = one batched `execute`:**");
   has(init, "keep total question-harvest skill slice text under ~15 KB");
   has(init, "never read a SKILL.md end-to-end");
@@ -306,7 +322,7 @@ test("init: performance discipline batches work, bounds skill reads, avoids full
   has(init, "**No full re-reads after writing:**");
   has(init, "verify files/staging with one batched targeted `ls`");
   has(init, "**Compact output:**");
-  assert.ok(Buffer.byteLength(init, "utf8") < 19000, "init prompt should stay compact (<19 KB)");
+  assert.ok(Buffer.byteLength(init, "utf8") < 23500, "init prompt should stay compact (<23.5 KB)");
 });
 
 test("init and researcher read only targeted sections and skip stale artifacts", () => {

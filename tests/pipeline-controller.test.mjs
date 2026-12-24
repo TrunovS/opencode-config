@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import plugin from "../plugins/pipeline-controller.js";
 
 function makeReply(status) {
@@ -118,7 +119,11 @@ async function makeHarness(options = {}) {
     root, hooks, tools, calls,
     tool: tools.pipeline_stage,
     runStage: async (stage, prompt, resetTimings = false) => tools.pipeline_stage.execute({ stage, prompt, resetTimings }, { sessionID: SID, agent: "pipeline" }),
-    questionBefore: async (questions) => hooks["tool:execute.before"]({ tool: "question", agent: "pipeline", sessionID: SID, input: { questions } }),
+    questionBefore: async (questions) => {
+      const event = { tool: "question", agent: "pipeline", sessionID: SID, input: { questions } };
+      await hooks["tool:execute.before"](event);
+      return event;
+    },
     questionAfter: async (questions, answerText) => hooks["tool:execute.after"]({ tool: "question", status: "completed", agent: "pipeline", sessionID: SID, input: { questions }, result: { content: [{ type: "text", text: answerText }] } }),
     permission: async (cmd) => {
       const e = { sessionID: SID, agent: "pipeline", action: "shell", resources: [cmd], effect: "allow" };
@@ -157,13 +162,177 @@ test("pipeline_stage runs init subagent, writes artifact/timings, returns STAGE 
     assert.match(out.content, /\.opencode\/pipeline\/pipeline-init\.md/);
     assert.equal(h.calls.create.length, 1);
     assert.equal(h.calls.create[0].agent, "init");
-    assert.equal(h.calls.prompt[0].text, "Mode: ASSESS_ONLY");
-    assert.equal(h.calls.remove.length, 1);
+    assert.ok(h.calls.prompt[0].text.startsWith("DETERMINISTIC INIT FAST PATH (assess)"));
+    assert.equal(h.calls.remove.length, 0, "child stage sessions are retained for inspection");
     const artifact = await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-init.md"), "utf8");
     assert.match(artifact, /INIT_STATUS: READY/);
+    assert.match(out.content, /SUMMARY_FILE: \.opencode\/pipeline\/pipeline-init-summary\.md/);
+    assert.match(out.content, /Do NOT copy, re-render, or repeat the summary body in assistant text/);
+    assert.match(out.content, /Stage summary: \[pipeline-init-summary\.md\]\([^)]+\) — \d+s/);
+    assert.equal(out.metadata && out.metadata.summaryPath, ".opencode/pipeline/pipeline-init-summary.md");
+    assert.equal(out.metadata && out.metadata.duration, out.metadata && out.metadata.duration);
+    assert.match(String(out.metadata && out.metadata.duration), /^\d+s$/);
+    const summaryFile = await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-init-summary.md"), "utf8");
+    assert.match(summaryFile, /^### \[init\] Stage Summary/);
+    assert.match(summaryFile, /\*\*Work Log\*\*/);
+    assert.match(summaryFile, /- Status: READY/);
     const timings = JSON.parse(await fs.readFile(path.join(h.root, ".opencode/pipeline/pipeline-timings.json"), "utf8"));
     assert.equal(timings[0].stage, "init");
+    assert.ok((await fs.stat(path.join(h.root, ".opencode/pipeline/init-engine.mjs"))).isFile());
+    const engineInput = JSON.parse(await fs.readFile(path.join(h.root, ".opencode/pipeline/init-engine-input.json"), "utf8"));
+    assert.equal(engineInput.mode, "assess");
+    assert.equal(engineInput.projectRoot, h.root);
+    await assert.rejects(fs.access(path.join(h.root, ".opencode/pipeline/pipeline-init-apply-brief.md")));
   } finally { await h.cleanup(); }
+});
+
+test("controller injects read-only INIT_PREFLIGHT facts into init child prompt", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-preflight-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# test\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/config.yaml"), "git:\n  branch_prefix: feature/\n", "utf8");
+    await fs.mkdir(path.join(root, ".opencode/skills/aif"), { recursive: true });
+    await fs.writeFile(path.join(root, ".opencode/skills/aif/SKILL.md"), "# aif\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "context"], { cwd: root });
+    const h = await makeHarness({ root, reply: makeReply("READY") });
+    try {
+      await h.runStage("init", "Goal: Add a small widget. Mode: ASSESS_ONLY. Follow your stage prompt.", true);
+      assert.match(h.calls.prompt[0].text, /^DETERMINISTIC INIT FAST PATH \(assess\)/);
+      const engineInput = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/init-engine-input.json"), "utf8"));
+      const pf = engineInput.preflight;
+      assert.equal(pf.vcs, "git");
+      assert.equal(pf.branch, "main");
+      assert.equal(pf.tree, "clean");
+      assert.equal(pf.skillsInstalled, true);
+      assert.equal(pf.skillPaths.aif, path.join(root, ".opencode/skills/aif/SKILL.md"));
+      assert.equal(pf.requiredFiles[".ai-factory/config.yaml"], true);
+      assert.equal(pf.requiredFiles[".ai-factory/ARCHITECTURE.md"], false);
+      assert.deepEqual(pf.missingRequired.includes(".ai-factory/ARCHITECTURE.md"), true);
+      assert.match(pf.suggestedBranch, /^feature\/add-a-small-widget/);
+      assert.equal(pf.ignorePlan.file, ".gitignore");
+      assert.equal(pf.ignorePlan.mustNotUse, ".ai-factory/");
+      assert.equal(pf.ignorePlan.exists, false);
+      assert.ok(pf.ignorePlan.appendLines.includes(".ai-factory/*"));
+      assert.ok(!pf.ignorePlan.appendLines.includes(".ai-factory/"));
+      assert.ok(pf.ignorePlan.appendLines.includes("!.ai-factory/rules/**"));
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("controller uses deterministic fast APPLY input when architecture answer is present", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-fast-apply-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# test\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    const h = await makeHarness({ root, reply: makeReply("READY") });
+    try {
+      await h.runStage("init", "Mode: APPLY_ANSWERS. base pattern = Layered Architecture (layers); tests = No.", true);
+      assert.match(h.calls.prompt[0].text, /^DETERMINISTIC INIT FAST PATH \(apply\)/);
+      assert.match(h.calls.prompt[0].text, /node \.opencode\/pipeline\/init-engine\.mjs/);
+      const engineInput = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/init-engine-input.json"), "utf8"));
+      assert.equal(engineInput.mode, "apply");
+      assert.match(engineInput.prompt, /Layered Architecture/);
+      assert.ok((await fs.stat(path.join(root, ".opencode/pipeline/init-engine.mjs"))).isFile());
+      assert.ok(engineInput.preflight.ignorePlan.appendLines.includes(".ai-factory/*"));
+      assert.ok(!engineInput.preflight.ignorePlan.appendLines.includes(".ai-factory/"));
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("controller injects compact briefs, preflights, and verify script for non-init stages", async () => {
+  let initStatus = "NEEDS_INPUT";
+  const h = await makeHarness({ reply: (stage) => {
+    if (stage === "init") return makeInitReply(initStatus);
+    if (stage === "planner") return makeReply("PLAN_READY");
+    if (stage === "reviewer") return makeReply("APPROVED");
+    if (stage === "researcher") return makeReply("RESEARCH_READY");
+    return makeReply("COMPLETE");
+  } });
+  try {
+    await h.runStage("init", "Goal: Build demo. Mode: ASSESS_ONLY", true);
+    const prefQ = combinedQuestion();
+    await h.questionBefore(prefQ);
+    await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: No".');
+    initStatus = "READY";
+    await h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Layered Architecture; Tests=No", false);
+    const researchQ = [{ header: "Research stage", question: "Run research or skip?", options: [{ label: "Run research" }, { label: "Skip research" }] }];
+    await h.questionBefore(researchQ);
+    await h.questionAfter(researchQ, 'User has answered your questions: "Run research or skip?"="Run research".');
+    await h.runStage("researcher", "Goal: Build demo. Follow your stage prompt.");
+    await h.runStage("planner", "Goal: Build demo. tests=No, docs=No. Follow your stage prompt.");
+    const plan = "## Files to Create/Modify\n- `CMakeLists.txt`\n- `src/main.cpp`\n\n## Verification Commands\n```sh\ncmake -S . -B build && cmake --build build\n./build/demo\n```\n";
+    await fs.mkdir(path.join(h.root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(h.root, ".ai-factory/PLAN.md"), plan, "utf8");
+    await h.runStage("implementer", "Goal: Build demo. Follow your stage prompt.");
+    await h.runStage("reviewer", "Goal: Build demo. Follow your stage prompt.");
+    const byStage = {};
+    const created = h.calls.create.map((c) => c.agent);
+    for (let i = 0; i < created.length; i++) if (created[i] !== "init") byStage[created[i]] = h.calls.prompt[i].text;
+    assert.match(byStage.researcher, /RESEARCHER BRIEF \(inline authoritative/);
+    assert.match(byStage.planner, /PLANNER_BRIEF: \.opencode\/pipeline\/pipeline-planner-brief\.md/);
+    assert.match(byStage.planner, /Required Verification Commands block|Verification Commands sh block/);
+    assert.match(byStage.implementer, /IMPLEMENTER_PREFLIGHT:/);
+    assert.match(byStage.implementer, /VERIFY_SCRIPT: \.opencode\/pipeline\/pipeline-verify\.mjs/);
+    assert.match(byStage.reviewer, /REVIEW_FACTS \(controller-computed/);
+    assert.match(byStage.reviewer, /VERIFY_SCRIPT: \.opencode\/pipeline\/pipeline-verify\.mjs/);
+    assert.ok((await fs.stat(path.join(h.root, ".opencode/pipeline/pipeline-planner-brief.md"))).isFile());
+    assert.ok((await fs.stat(path.join(h.root, ".opencode/pipeline/pipeline-researcher-brief.md"))).isFile());
+    assert.ok((await fs.stat(path.join(h.root, ".opencode/pipeline/pipeline-verify.mjs"))).isFile());
+  } finally { await h.cleanup(); }
+});
+
+test("controller removeLines flags directory-level .ai-factory/ and writes APPLY brief from installed skills", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-apply-brief-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# test\n");
+    await fs.writeFile(path.join(root, ".gitignore"), ".opencode/\n.ai-factory/\n", "utf8");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    const aifDir = path.join(root, ".opencode/skills/aif");
+    const archDir = path.join(root, ".opencode/skills/aif-architecture");
+    await fs.mkdir(path.join(aifDir, "references"), { recursive: true });
+    await fs.mkdir(path.join(archDir, "references"), { recursive: true });
+    await fs.writeFile(path.join(aifDir, "SKILL.md"), "# aif\n", "utf8");
+    for (const [name, content] of Object.entries({
+      "SETUP-CONFIG.md": "SETUP-CONFIG-CONTENT",
+      "SETUP-NEW.md": "SETUP-NEW-CONTENT",
+      "SETUP-EXISTING.md": "SETUP-EXISTING-CONTENT",
+      "SETUP-EMPTY.md": "SETUP-EMPTY-CONTENT",
+      "SETUP-AGENTS.md": "SETUP-AGENTS-CONTENT",
+      "SETUP-COMPLETION.md": "SETUP-COMPLETION-CONTENT"
+    })) await fs.writeFile(path.join(aifDir, "references", name), content, "utf8");
+    await fs.writeFile(path.join(archDir, "SKILL.md"), "### Step 7: Generate ARCHITECTURE.md\nSTEP7-CONTENT\n\n## Artifact Ownership\nEND\n", "utf8");
+    await fs.writeFile(path.join(archDir, "references/LAYERED.md"), "LAYERED-CONTENT", "utf8");
+    await fs.writeFile(path.join(archDir, "references/EXPLICIT-ARCHITECTURE.md"), "EXPLICIT-CONTENT", "utf8");
+    const h = await makeHarness({ root, reply: makeReply("READY") });
+    try {
+      await h.runStage("init", "Mode: APPLY_ANSWERS. Architecture choice pending; do not assume a pattern.", true);
+      const promptText = h.calls.prompt[0].text;
+      assert.match(promptText, /INIT_APPLY_BRIEF: \.opencode\/pipeline\/pipeline-init-apply-brief\.md/);
+      const marker = "INIT_PREFLIGHT (controller-computed read-only; trust these facts and do not re-run these checks):\n";
+      const idx = promptText.indexOf(marker);
+      const pf = JSON.parse(promptText.slice(idx + marker.length).split("\n\nINIT_APPLY_BRIEF:")[0]);
+      assert.ok(pf.ignorePlan.removeLines.includes(".ai-factory/"));
+      assert.ok(pf.ignorePlan.appendLines.includes(".ai-factory/*"));
+      assert.ok(!pf.ignorePlan.appendLines.includes(".opencode/"));
+      const brief = await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-init-apply-brief.md"), "utf8");
+      assert.ok(brief.includes("INIT APPLY BRIEF"));
+      assert.ok(brief.includes("SETUP-CONFIG-CONTENT"));
+      assert.ok(brief.includes("SETUP-NEW-CONTENT"));
+      assert.ok(brief.includes("SETUP-AGENTS-CONTENT"));
+      assert.ok(brief.includes("STEP7-CONTENT"));
+      assert.ok(brief.includes("LAYERED-CONTENT"));
+      assert.ok(!brief.includes("EXPLICIT-CONTENT"), "must not pick Explicit Architecture from the word explicitly");
+      assert.ok(brief.includes(".ai-factory/*"));
+      assert.ok(!brief.includes("SETUP-EXISTING-CONTENT"));
+      assert.ok(!brief.includes("END\n"), "brief stops at the architecture artifact-ownership boundary");
+      assert.ok(Buffer.byteLength(brief, "utf8") < 50000);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
 test("controller enforces init architecture questions, APPLY_ANSWERS, preferences, research, plan, and implement sequence", async () => {
@@ -176,12 +345,14 @@ test("controller enforces init architecture questions, APPLY_ANSWERS, preference
     await assert.rejects(() => h.runStage("planner", "plan"), /INIT_APPLY_REQUIRED/);
     // APPLY_ANSWERS is blocked before architecture questions are asked
     await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Architecture: Layered"), /INIT_ARCHITECTURE_QUESTION_REQUIRED/);
-    // preferences question must include tests policy
-    await assert.rejects(() => h.questionBefore([{ header: "Setup", question: "Logging level?", options: [{ label: "info" }] }]), /INIT_PREFERENCES_REQUIRED/);
-    // a tests-only question without architecture choices is rejected
-    await assert.rejects(() => h.questionBefore([{ header: "Setup & Preferences", question: "Tests policy? Also logging, docs, commit, methodology", options: [{ label: "Tests: Yes" }] }]), /INIT_ARCHITECTURE_QUESTION_REQUIRED/);
-    const prefQ = combinedQuestion();
-    await h.questionBefore(prefQ);
+    // controller deterministically replaces compressed/incomplete init question forms with the canonical complete form
+    const injectedPref = await h.questionBefore([{ header: "Setup", question: "Logging level?", options: [{ label: "info" }] }]);
+    const injectedText = JSON.stringify(injectedPref.input.questions);
+    for (const required of ["Tests policy", "Logging", "Documentation", "Commit strategy", "Methodology", "Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices"]) {
+      assert.ok(injectedText.includes(required), "canonical init form includes " + required);
+    }
+    assert.ok(!injectedText.includes("Flat / no structure"), "invalid architecture option must not survive");
+    const prefQ = injectedPref.input.questions;
     await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Layered Architecture"; "Tests policy?"="Tests: Yes".');
     // Contradictions: None must not trigger a contradiction gate; APPLY_ANSWERS returns READY
     initStatus = "READY";
@@ -221,11 +392,13 @@ test("controller enforces contradiction resolution after APPLY_ANSWERS and rejec
     const apply1 = await h.runStage("init", "Mode: APPLY_ANSWERS. Architecture: Structured Modules", false);
     assert.match(apply1.content, /Contradictions: "DESCRIPTION\.md says keep flat"/);
     await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Resolve by aligning"), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
-    // question without contradiction resolution options is rejected
-    await assert.rejects(() => h.questionBefore([{ header: "Setup", question: "Tests policy?", options: [{ label: "Tests: Yes" }] }]), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
-    await assert.rejects(() => h.questionBefore([{ header: "Contradiction", question: "There are contradictions", options: [{ label: "OK" }] }]), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
-    await h.questionBefore(CONTRADICTION_QUESTION);
-    await h.questionAfter(CONTRADICTION_QUESTION, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
+    // controller injects the canonical contradiction resolution question even if parent omitted/invalidated it
+    const contradictionEvent = await h.questionBefore([{ header: "Contradiction", question: "There are contradictions", options: [{ label: "OK" }] }]);
+    const contradictionText = JSON.stringify(contradictionEvent.input.questions);
+    assert.ok(contradictionText.includes("Align implementation to the selected architecture and update DESCRIPTION/RULES"));
+    assert.ok(contradictionText.includes("Simplify/replace architecture to match DESCRIPTION"));
+    assert.ok(contradictionText.includes("Revise architecture choice"));
+    await h.questionAfter(contradictionEvent.input.questions, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
     // READY returned while still listing unresolved contradictions is not accepted as READY
     initReply = makeInitReply("READY", {
       contradictions: '"DESCRIPTION.md says keep flat" vs "ARCHITECTURE.md mandates Structured Modules Services/Models"'
@@ -235,8 +408,8 @@ test("controller enforces contradiction resolution after APPLY_ANSWERS and rejec
     await assert.rejects(() => h.runStage("planner", "plan"), /INIT_APPLY_REQUIRED/);
     await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Applied"), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
     // ask resolution again, then a clean APPLY_ANSWERS READY clears the gates
-    await h.questionBefore(CONTRADICTION_QUESTION);
-    await h.questionAfter(CONTRADICTION_QUESTION, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
+    const contradictionEvent2 = await h.questionBefore(CONTRADICTION_QUESTION);
+    await h.questionAfter(contradictionEvent2.input.questions, 'User has answered your questions: "Resolve..."="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
     initReply = makeInitReply("READY");
     await h.runStage("init", "Mode: APPLY_ANSWERS. Resolution applied; contradictions resolved", false);
     await assert.rejects(() => h.runStage("planner", "plan"), /RESEARCH_QUESTION_REQUIRED/);

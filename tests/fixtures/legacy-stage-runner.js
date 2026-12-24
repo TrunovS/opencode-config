@@ -156,6 +156,6 @@ console.log("=== [" + stage + "] done in " + duration + " | artifact: " + artifa
 const header = "### [" + stage + "] Stage Summary\n\n**Duration:** " + duration + "\n**Full report:** [" + artifact + "](" + absArtifact + ")";
 const workLogSection = workLogBody ? workLogBody : "_(WORK LOG missing from stage result; see full report)_";
 const summary = header + "\n\n" + summaryBody + "\n\n**Work Log**\n\n" + workLogSection;
-const directive = "ORCHESTRATOR DIRECTIVE: In your next assistant message, you MUST write the Stage Summary below VERBATIM as visible Markdown text BEFORE any question or execute call; never call a tool with empty text. Do not include this directive line in the copied summary.";
+const directive = "ORCHESTRATOR DIRECTIVE: Canonical Stage Summary is written deterministically and included below. Do NOT copy, re-render, or repeat it in assistant text; proceed to the next gate/stage.";
 return "STAGE: " + stage + " | elapsedSeconds=" + elapsedSeconds + " | duration=" + duration + "\n" + directive + "\n\n" + summary;
 

@@ -93,6 +93,12 @@ Use the current local date/time for `Updated:`. Preserve the exact markers, meta
 - If `execute` returns `SyntaxError` or `ReferenceError`, fix the JS wrapper or split into smaller calls; never resend the same malformed script.
 - **Syntax guard:** never paste raw shell as the program body — bad: `curl -sL URL | head`; good: `return await tools.shell({ command: "curl -sL URL | head -c 12000" });`. Never embed raw Markdown backticks/code fences in a JS template literal; build long Markdown as an array of quoted lines joined with `"\n"` or escape every backtick. Read the reported `<program>:line:col` and fix that exact line; after two syntax errors change strategy (array-join / split calls).
 
+### Performance & Output Discipline (CRITICAL)
+- **Trust inline RESEARCHER_BRIEF:** it is authoritative; do NOT read the brief file, AGENTS.md, config, or other context files; do NOT load or dump skill docs; do not list project files unless strictly necessary.
+- **Max 3 model calls:** Call 1 = ONE execute call batching all local read-only probes (tool versions) plus all tools.websearch calls in parallel (max 2 searches; no doc fetch unless search snippets are insufficient). Call 2 = write .ai-factory/RESEARCH.md ONCE with the final correct timestamp (never edit/rewrite timestamp). Call 3 = final compact STAGE SUMMARY + WORK LOG only.
+- **Lightweight tier (simple/greenfield/low-uncertainty tasks):** RESEARCH.md ≤350-450 words / ≤650-750 output tokens; 2-3 one-line options only; no code examples or tutorials; 1-2 searches batched; final report ≤120-150 tokens. No other tool calls.
+- Keep reasoning/tool output minimal; write concise bullets, never essays.
+
 ### Research Duties (delegated to aif-explore)
 ### Scope Fidelity (user request wins)
 - Treat `.ai-factory/ARCHITECTURE.md` examples, Folder Structure/Code Examples, and illustrative modules (`greeting.hpp`, `greeting.cpp`, `utils.*`, etc.) as illustrative only. Do NOT promote them into required files, options, or a recommended layout.
