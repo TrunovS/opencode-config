@@ -1,7 +1,7 @@
 ---
 description: Implements approved plan contract and aif project rules, owns implementation quality, and reports all deviations.
 mode: subagent
-model: ollama/kat-coder-v2.5:ctx65536
+model: ollama/kat-coder-v2.5:ctx102400
 permissions:
   - action: read
     resource: "*"

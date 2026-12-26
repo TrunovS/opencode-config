@@ -1,7 +1,7 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "default_agent": "pipeline",
-  "model": "ollama/kat-coder-v2.5:ctx65536",
+  "model": "ollama/kat-coder-v2.5:ctx102400",
   "experimental": {
     "full_codemode": true,
     "codemode_agents": true
@@ -24,6 +24,14 @@
             "context": 65536,
             "input": 57344,
             "output": 8192
+          }
+        },
+        "kat-coder-v2.5:ctx102400": {
+          "name": "KAT-Coder V2.5 (Local, 100K)",
+          "limit": {
+            "context": 102400,
+            "input": 96256,
+            "output": 6144
           }
         },
         "kat-coder-v2.5:ctx65536": {
