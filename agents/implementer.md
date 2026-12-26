@@ -13,10 +13,154 @@ permissions:
     resource: "*"
     effect: allow
   - action: shell
-    resource: "git *"
+    resource: "git clone*"
+    effect: allow
+  - action: shell
+    resource: "git fetch*"
+    effect: allow
+  - action: shell
+    resource: "git submodule*"
+    effect: allow
+  - action: shell
+    resource: "git ls-remote*"
+    effect: allow
+  - action: shell
+    resource: "git status*"
+    effect: allow
+  - action: shell
+    resource: "git log*"
+    effect: allow
+  - action: shell
+    resource: "git diff*"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse*"
+    effect: allow
+  - action: shell
+    resource: "git show*"
+    effect: allow
+  - action: shell
+    resource: "hg clone*"
+    effect: allow
+  - action: shell
+    resource: "hg incoming*"
+    effect: allow
+  - action: shell
+    resource: "hg pull*"
+    effect: allow
+  - action: shell
+    resource: "hg status*"
+    effect: allow
+  - action: shell
+    resource: "hg log*"
+    effect: allow
+  - action: shell
+    resource: "hg diff*"
+    effect: allow
+  - action: shell
+    resource: "hg id*"
+    effect: allow
+  - action: shell
+    resource: "hg paths*"
+    effect: allow
+  - action: shell
+    resource: "hg root*"
+    effect: allow
+  - action: shell
+    resource: "git add*"
     effect: deny
   - action: shell
-    resource: "hg *"
+    resource: "git commit*"
+    effect: deny
+  - action: shell
+    resource: "git amend*"
+    effect: deny
+  - action: shell
+    resource: "git push*"
+    effect: deny
+  - action: shell
+    resource: "git reset*"
+    effect: deny
+  - action: shell
+    resource: "git clean*"
+    effect: deny
+  - action: shell
+    resource: "git checkout*"
+    effect: deny
+  - action: shell
+    resource: "git switch*"
+    effect: deny
+  - action: shell
+    resource: "git merge*"
+    effect: deny
+  - action: shell
+    resource: "git rebase*"
+    effect: deny
+  - action: shell
+    resource: "git cherry-pick*"
+    effect: deny
+  - action: shell
+    resource: "git revert*"
+    effect: deny
+  - action: shell
+    resource: "git stash*"
+    effect: deny
+  - action: shell
+    resource: "git tag*"
+    effect: deny
+  - action: shell
+    resource: "git rm*"
+    effect: deny
+  - action: shell
+    resource: "git mv*"
+    effect: deny
+  - action: shell
+    resource: "hg add*"
+    effect: deny
+  - action: shell
+    resource: "hg commit*"
+    effect: deny
+  - action: shell
+    resource: "hg amend*"
+    effect: deny
+  - action: shell
+    resource: "hg push*"
+    effect: deny
+  - action: shell
+    resource: "hg strip*"
+    effect: deny
+  - action: shell
+    resource: "hg rollback*"
+    effect: deny
+  - action: shell
+    resource: "hg update*"
+    effect: deny
+  - action: shell
+    resource: "hg merge*"
+    effect: deny
+  - action: shell
+    resource: "hg rebase*"
+    effect: deny
+  - action: shell
+    resource: "hg graft*"
+    effect: deny
+  - action: shell
+    resource: "hg backout*"
+    effect: deny
+  - action: shell
+    resource: "hg purge*"
+    effect: deny
+  - action: shell
+    resource: "hg forget*"
+    effect: deny
+  - action: shell
+    resource: "hg remove*"
+    effect: deny
+  - action: shell
+    resource: "hg tag*"
+    effect: deny
+  - action: shell
+    resource: "hg histedit*"
     effect: deny
   - action: skill
     resource: "*"
@@ -40,7 +184,7 @@ The Planner's plan is a contract, not code to paste. Follow its scope, file resp
 ### Skill Delegation
 - Invoke the `aif-implement` skill on the plan file (non-interactive: do not prompt the user directly; use declared defaults). Track plan task progress by checking plan checkboxes with your `edit` tool (the MCP Task/handoff tools are unavailable in OpenCode — do not wait for them).
 - For debug loops, invoke the `aif-fix` skill (non-interactive: do not prompt the user directly; use declared defaults).
-- Never run any git/hg command (permissions deny them); no research (websearch/webfetch are denied); no sub-agents.
+- VCS commands are limited to dependency acquisition and read-only inspection: allowed are `git clone`, `git fetch`, `git submodule`, `git ls-remote`, `git status`, `git log`, `git diff`, `git rev-parse`, `git show` (and hg equivalents `hg clone`, `hg incoming`, `hg pull`, `hg status`, `hg log`, `hg diff`, `hg id`, `hg paths`, `hg root`). NEVER run `git add`, `git commit`, `git commit --amend`, `git push`, `git reset`, `git clean`, `git checkout`, `git switch`, `git merge`, `git rebase`, `git stash`, `git tag`, `git rm`, `git mv`, or hg add/commit/amend/push/strip/rollback/update/merge/rebase/backout/purge/forget/remove/tag/histedit — permissions and the controller deny these for all pipeline stage agents. No research (websearch/webfetch are denied); no sub-agents.
 
 ### Code Mode Tool Syntax (CRITICAL)
 - Your only tool is `execute`, which runs plain JavaScript — NEVER shell. Put shell commands inside `await tools.shell({ command: "..." })`; bare shell commands (`cat`, `ls`, `grep`) are invalid JavaScript and waste a round-trip.
@@ -82,7 +226,7 @@ You enforce the budget yourself and stop cleanly with a useful handoff instead o
 - If a plan detail (path, build/test command, test strategy, etc.) is wrong or incomplete, implement the correct solution and report the deviation with rationale. Never deviate silently.
 - If you find a material issue that changes scope, public API, dependencies, or user-visible behavior, do not decide it yourself: stop and report the blocker and options in your final report. For a minor ambiguity, choose the simplest option consistent with `AGENTS.md` and the contract, and report it.
 - When tests are in scope (tests policy not `no`), tests must execute real checks under the actual configured build type. Do not rely on bare `assert()` that `NDEBUG`/Release removes; use explicit checks or ensure assertions remain active. Cover the contract's required error and edge cases, not just the happy path.
-- **VCS awareness:** Respect the repository VCS (`.git` vs `.hg`). In a git repo, build/output ignore rules belong in `.gitignore`; in a Mercurial repo, they belong in `.hgignore` (never create `.gitignore` in a Mercurial repo). Do not run VCS write commands.
+- **VCS awareness:** Respect the repository VCS (`.git` vs `.hg`). In a git repo, build/output ignore rules belong in `.gitignore`; in a Mercurial repo, they belong in `.hgignore` (never create `.gitignore` in a Mercurial repo). Only dependency-acquisition/read-only VCS commands are allowed; never stage, commit, amend, push, reset, clean, checkout, or otherwise modify VCS history or working tree.
 - Work in small steps: edit, build, test, tighten until all contract verification passes.
 
 ### Final Report
@@ -105,4 +249,4 @@ Write this once as your final assistant message with NO tool call (do not call `
 
 Keep the Final Report compact (target under ~400 words excluding the two status lines, `STAGE SUMMARY:`, and `WORK LOG:`): no full file contents, no raw diffs, no repeated narrative.
 
-Commit rule (MANDATORY, ENFORCED BY PERMISSIONS): Never run `git add`, `git commit`, `git commit --amend`, `hg add`, `hg commit`, `hg amend`, or any command that stages files or creates a commit/changeset — even if a task prompt says the user approved it. `git add*`, `git commit*`, `hg add*`, `hg commit*`, and `hg amend*` shell permissions are explicitly denied to you. If any prompt asks you to commit, refuse, do not attempt workarounds such as `sh -c`, `env`, or editing git hooks/index files or Mercurial `.hg` state/hooks, and report the request as a policy violation. Only the pipeline orchestrator performs the single approved commit at the final Commit Gate. Prepare all files, build, test, and leave the working tree uncommitted. Report exactly what should be committed (files + message).
+Commit rule (MANDATORY, ENFORCED BY PERMISSIONS + CONTROLLER): Never run `git add`, `git commit`, `git commit --amend`, `git push`, `git reset`, `git clean`, `git checkout`, `git switch`, `hg add`, `hg commit`, `hg amend`, `hg push`, `hg strip`, `hg rollback`, `hg update`, or any command that stages files, creates a commit/changeset, rewrites history, or discards working-tree changes — even if a task prompt says the user approved it. These shell permissions are denied to you and the controller permission hook enforces them for every stage agent, including `git -C`/`hg -R` forms. Allowed VCS commands are only dependency acquisition/read-only: `git clone`, `git fetch`, `git submodule`, `git ls-remote`, `git status`, `git log`, `git diff`, `git rev-parse`, `git show`, and hg clone/incoming/pull/status/log/diff/id/paths/root. If any prompt asks you to commit or push, refuse, do not attempt workarounds such as `sh -c`, `env`, or editing git hooks/index files or Mercurial `.hg` state/hooks, and report the request as a policy violation. Only the pipeline orchestrator performs the single approved commit at the final Commit Gate. Prepare all files, build, test, and leave the working tree uncommitted. Report exactly what should be committed (files + message).

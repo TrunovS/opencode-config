@@ -5,44 +5,81 @@ import pathmod from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { extractResearchActive, parseVerificationCommands, buildVerifyScript, buildResearcherBrief, buildPlannerBrief, summarizeReviewFacts, extractPlanFileList } from "../lib/stage-helpers.js";
-import { buildInitQuestionFields } from "../lib/init-engine.js";
+import { extractResearchActive, parseVerificationCommands, buildVerifyScript, buildResearcherBrief, buildPlannerBrief, summarizeReviewFacts, extractPlanFileList, extractResearchClarification, validateResearchClarificationQuestion, describeResearchClarification } from "../lib/stage-helpers.js";
 
 const STAGES = ["init", "researcher", "planner", "implementer", "reviewer"];
+const STAGE_AGENTS = new Set(STAGES);
 const states = new Map();
+const childToParent = new Map();
+
+function vcsCalls(command) {
+  const calls = [];
+  const s = String(command || "");
+  const re = /(^|[;&|()\s])(git|hg)(?=\s|$)/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const after = s.slice(re.lastIndex);
+    const segment = after.split(/[;&|\n]/)[0];
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    let sub = "";
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (!t) continue;
+      if (t.startsWith("-")) {
+        if (/^(-C|-c|-R|--git-dir|--work-tree|--namespace|--config|--cwd|--repository|--repo)$/.test(t)) i++;
+        continue;
+      }
+      sub = t.toLowerCase().replace(/^\(?|\)?$/g, "");
+      break;
+    }
+    calls.push({ tool: m[2], sub });
+    re.lastIndex = Math.max(re.lastIndex, m.index + m[0].length);
+  }
+  return calls;
+}
 const summaryStart = /(?:^|\n)[ \t]*(?:[-*+][ \t]+)?(?:#{1,6}[ \t]*)?(?:\*\*|__)?(?:\d+[.)][ \t]*)?STAGE SUMMARY\b(?:\*\*|__)?[ \t]*:?[ \t]*(?:\*\*|__)?[ \t]*:?[ \t]*(?:\n|$)/i;
 const workLogStart = /(?:^|\n)[ \t]*(?:[-*+][ \t]+)?(?:#{1,6}[ \t]*)?(?:\*\*|__)?(?:\d+[.)][ \t]*)?WORK\s+LOG\b[^\n]*(?:\n|$)/i;
+
+function defaultTaskState() {
+  return {
+    initSeen: false,
+    initStatus: "",
+    initNeedsApply: false,
+    initApplyDone: false,
+    initApplyAttempted: false,
+    initArchitecturePending: false,
+    initArchitectureAsked: false,
+    initContradictionPending: false,
+    initContradictionAsked: false,
+    initPreferencesPending: false,
+    initPreferencesAsked: false,
+    researchDecision: "",
+    researchCompleted: false,
+    researchClarificationPending: false,
+    researchClarificationAsked: false,
+    researchClarification: null,
+    researchClarificationAnswer: "",
+    planReady: false,
+    implementCompleted: false,
+    reviewCompleted: false,
+    reviewApproved: false,
+    reviewFixPending: false,
+    reviewRereviewPending: false,
+    commitApproved: false,
+    initAnswers: [],
+    initGoal: "",
+    initPreflight: null,
+    initContradictions: "",
+    lastChildId: null,
+    commitDone: false,
+    finalTimingNoticePosted: false
+  };
+}
 
 function getState(sessionID) {
   let s = states.get(sessionID);
   if (!s) {
-    s = {
-      initSeen: false,
-      initStatus: "",
-      initNeedsApply: false,
-      initApplyDone: false,
-      initApplyAttempted: false,
-      initArchitecturePending: false,
-      initArchitectureAsked: false,
-      initContradictionPending: false,
-      initContradictionAsked: false,
-      initPreferencesPending: false,
-      initPreferencesAsked: false,
-      researchDecision: "",
-      researchCompleted: false,
-      planReady: false,
-      implementCompleted: false,
-      reviewCompleted: false,
-      reviewApproved: false,
-      reviewFixPending: false,
-      reviewRereviewPending: false,
-      commitApproved: false,
-      initAnswers: [],
-      initGoal: "",
-      initPreflight: null,
-      initContradictions: "",
-      initInjectedQuestions: null
-    };
+    s = defaultTaskState();
     states.set(sessionID, s);
   }
   return s;
@@ -324,6 +361,8 @@ async function buildInitPreflight(root, prompt) {
       ".opencode/": /^\s*\^?\\?\.opencode\//m.test(hgIgnore),
       ".ai-factory working": /PLAN\|RESEARCH/.test(hgIgnore) || /\.ai-factory\/PLAN\.md/.test(hgIgnore)
     } : null;
+    const tracked = runVcsCommand("hg", ["files", "--", ...INIT_REQUIRED_FILES, ".hgignore"], root);
+    out.trackedStable = tracked.ok ? tracked.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
     const stableStatus = runVcsCommand("hg", ["status", "-mard", "--", ...INIT_REQUIRED_FILES, ".hgignore"], root);
     out.stableStatus = stableStatus.ok ? stableStatus.stdout.split(/\r?\n/).filter(Boolean).slice(0, 20) : [];
   }
@@ -370,25 +409,133 @@ function parseChangedPaths(statusOutput) {
   return Array.from(new Set(out));
 }
 
+async function postSynthetic(ctx, sessionID, payload) {
+  if (!sessionID || !String(sessionID).startsWith("ses_")) return { ok: false, skipped: true };
+  const body = { ...payload, sessionID };
+  const fns = [];
+  try { if (ctx && ctx.session && typeof ctx.session.synthetic === "function") fns.push(() => ctx.session.synthetic(body)); } catch (e) {}
+  try { if (ctx && ctx.data && ctx.data.session && typeof ctx.data.session.synthetic === "function") fns.push(() => ctx.data.session.synthetic(body)); } catch (e) {}
+  for (const fn of fns) {
+    try { await fn(); return { ok: true }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  }
+  return { ok: false, skipped: true };
+}
+
+async function postSyntheticRunningNotice(ctx, sessionID, info) {
+  if (!info || !info.stage || !info.childId) return { ok: false, skipped: true };
+  const payload = {
+    text: "Stage " + info.stage + " is running in subagent session " + info.childId + " (click to watch it live).",
+    description: "[" + info.stage + "] running — click to watch subagent session",
+    metadata: { source: "subagent", childID: info.childId, agent: info.stage + " event", state: "running", stage: info.stage },
+    resume: false,
+    delivery: "steer"
+  };
+  return postSynthetic(ctx, sessionID, payload);
+}
+
 async function postSyntheticSubagentNotice(ctx, sessionID, info) {
-  if (!sessionID || !String(sessionID).startsWith("ses_") || !info || !info.childId) return { ok: false, skipped: true };
+  if (!info || !info.childId) return { ok: false, skipped: true };
   const description = "[" + info.stage + "] Stage Summary (" + (info.duration || "") + "): " + info.summaryPath;
   const text = "Stage Summary (" + info.stage + ", " + (info.duration || "") + ") written to " + info.summaryPath;
   const payload = {
-    sessionID,
     text,
     description,
     metadata: { source: "subagent", childID: info.childId, agent: info.stage, state: "completed", stage: info.stage, summaryPath: info.summaryPath, duration: info.duration || "", elapsedSeconds: info.elapsedSeconds || 0 },
     resume: false,
     delivery: "steer"
   };
-  const fns = [];
-  try { if (ctx && ctx.session && typeof ctx.session.synthetic === "function") fns.push(() => ctx.session.synthetic(payload)); } catch (e) {}
-  try { if (ctx && ctx.data && ctx.data.session && typeof ctx.data.session.synthetic === "function") fns.push(() => ctx.data.session.synthetic(payload)); } catch (e) {}
-  for (const fn of fns) {
-    try { await fn(); return { ok: true }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  return postSynthetic(ctx, sessionID, payload);
+}
+
+async function postSyntheticFinalTimingNotice(ctx, sessionID, info) {
+  const text = "FINAL_TIMING_TABLE_REQUIRED: Your final assistant message MUST include this exact timing table verbatim:\n\n" + String(info.markdown || "").trim();
+  const metadata = { source: "subagent", agent: "pipeline", state: "completed", stage: "timing", summaryPath: info.summaryPath || ".opencode/pipeline/pipeline-timing-summary.md", elapsedSeconds: 0 };
+  if (info.childId) metadata.childID = info.childId;
+  const payload = {
+    text,
+    description: "[pipeline] Final Timing Summary — include the timing table verbatim in your final message",
+    metadata,
+    resume: false,
+    delivery: "steer"
+  };
+  return postSynthetic(ctx, sessionID, payload);
+}
+
+function formatDurationSeconds(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
+}
+
+function buildTimingSummaryMarkdown(timings, state) {
+  const list = Array.isArray(timings) ? timings : [];
+  const skipResearch = Boolean(state && state.researchDecision === "skip" && !list.some((t) => t.stage === "researcher"));
+  const rows = [];
+  let skippedAdded = false;
+  for (const t of list) {
+    rows.push("| " + (t.label || t.stage) + " | " + (t.duration || formatDurationSeconds(t.elapsedSeconds)) + " |");
+    if (skipResearch && !skippedAdded && t.stage === "init") {
+      rows.push("| researcher (skipped) | — |");
+      skippedAdded = true;
+    }
   }
-  return { ok: false, skipped: true };
+  if (skipResearch && !skippedAdded) rows.push("| researcher (skipped) | — |");
+  if (!rows.length) rows.push("| (no stages executed) | — |");
+  const total = list.reduce((sum, t) => sum + (Number(t.elapsedSeconds) || 0), 0);
+  return "## Timing Summary\n\n| Stage | Duration |\n|---|---|\n" + rows.join("\n") + "\n\n**Total stage time:** " + formatDurationSeconds(total);
+}
+
+async function writeTimingSummaryFile(root, timings, state) {
+  const markdown = buildTimingSummaryMarkdown(timings, state) + "\n";
+  const rel = ".opencode/pipeline/pipeline-timing-summary.md";
+  const abs = pathmod.join(root, rel);
+  await fsp.mkdir(pathmod.dirname(abs), { recursive: true });
+  await fsp.writeFile(abs, markdown, "utf8");
+  return { rel, abs, markdown, markdownTrimmed: markdown.trim() };
+}
+
+async function readTimingsFile(root) {
+  try {
+    const abs = pathmod.join(root, ".opencode/pipeline/pipeline-timings.json");
+    if (!(await exists(abs))) return [];
+    const parsed = JSON.parse(await fsp.readFile(abs, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function ensureTimingSummary(root, state) {
+  const timings = await readTimingsFile(root);
+  return writeTimingSummaryFile(root, timings, state);
+}
+
+function appendFinalTimingToResult(event, timing) {
+  const block = "FINAL_TIMING_TABLE_REQUIRED (controller-injected; your next final assistant message MUST include this exact timing table verbatim and never omit it):\n\n" + String(timing.markdownTrimmed || timing.markdown || "").trim() + "\n";
+  const r = event.result;
+  if (typeof r === "string") {
+    event.result = (r.trim() ? r.replace(/\s+$/, "") + "\n\n" : "") + block;
+    return;
+  }
+  if (!r || typeof r !== "object") {
+    event.result = { output: block, content: [{ type: "text", text: block }] };
+    return;
+  }
+  let touched = false;
+  if (typeof r.output === "string") {
+    r.output = (r.output.trim() ? r.output.replace(/\s+$/, "") + "\n\n" : "") + block;
+    touched = true;
+  }
+  if (typeof r.content === "string") {
+    r.content = (r.content.trim() ? r.content.replace(/\s+$/, "") + "\n\n" : "") + block;
+    touched = true;
+  } else if (Array.isArray(r.content)) {
+    r.content.push({ type: "text", text: block });
+    touched = true;
+  } else if (r.content && typeof r.content === "object" && typeof r.content.text === "string") {
+    r.content.text = (r.content.text.trim() ? r.content.text.replace(/\s+$/, "") + "\n\n" : "") + block;
+    touched = true;
+  }
+  if (!touched) r.output = block;
 }
 
 function chooseArchitectureRef(prompt) {
@@ -480,7 +627,7 @@ function buildSummaryResult(stage, absArtifact, artifact, duration, elapsedSecon
   const summary = renderStageSummary(stage, absArtifact, artifact, duration, workLogBody, summaryBody);
   const link = "Stage summary: [pipeline-" + stage + "-summary.md](" + summaryAbs + ") — " + duration;
   const directive = "ORCHESTRATOR DIRECTIVE: Canonical Stage Summary is written deterministically to " + summaryRel + " and included below. Do NOT copy, re-render, or repeat the summary body in assistant text. In your next assistant message emit EXACTLY ONE short clickable handoff line before the next question/tool call: " + link + " — then proceed to the next gate/stage.";
-  return "STAGE: " + stage + " | elapsedSeconds=" + elapsedSeconds + " | duration=" + duration + "\nSUMMARY_FILE: " + summaryRel + "\n" + directive + "\n\n" + summary;
+  return "STAGE: " + stage + " | elapsedSeconds=" + elapsedSeconds + " | duration=" + duration + "\nSUMMARY_FILE: " + summaryRel + "\nTIMING_SUMMARY_FILE: .opencode/pipeline/pipeline-timing-summary.md\n" + directive + "\n\n" + summary;
 }
 
 async function runStage(ctx, input, context, state) {
@@ -497,12 +644,15 @@ async function runStage(ctx, input, context, state) {
   try { await fsp.mkdir(baseAbs, { recursive: true }); } catch (e) {}
 
   if (resetTimings) {
+    if (state) Object.assign(state, defaultTaskState());
     for (const name of STAGES) {
       await removeIfExists(pathmod.join(baseAbs, "pipeline-" + name + ".md"));
       await removeIfExists(pathmod.join(baseAbs, "pipeline-" + name + "-summary.md"));
     }
     await removeIfExists(pathmod.join(baseAbs, "pipeline-init-apply-brief.md"));
+    await removeIfExists(pathmod.join(baseAbs, "pipeline-timing-summary.md"));
     await removeIfExists(timingsAbs);
+    if (state) state.finalTimingNoticePosted = false;
   }
 
   let parentInfo = null;
@@ -516,6 +666,16 @@ async function runStage(ctx, input, context, state) {
       title: "pipeline-" + stage,
       location: parentInfo?.location || ctx?.location || undefined
     });
+    try {
+      if (child && child.id && context && context.sessionID) childToParent.set(String(child.id), String(context.sessionID));
+      if (state && child && child.id) state.lastChildId = child.id;
+    } catch (e) {}
+    try {
+      const running = await postSyntheticRunningNotice(ctx, context && context.sessionID, { stage, childId: child && child.id });
+      if (running && running.error) warnings.push("RUNNING_NOTICE_FAILED: " + running.error);
+    } catch (e) {
+      warnings.push("RUNNING_NOTICE_FAILED: " + String((e && e.message) || e));
+    }
     let childPrompt = prompt;
     if (stage === "init") {
       let preflight = null;
@@ -590,6 +750,9 @@ async function runStage(ctx, input, context, state) {
       } catch (e) {
         warnings.push("PLANNER_BRIEF_FAILED: " + String((e && e.message) || e));
       }
+      if (state && state.researchClarificationAnswer) {
+        childPrompt += "\n\nRESEARCH_CLARIFICATION_ANSWER (binding user answer to the Research Clarification Gate; planner MUST honor the chosen option and open-question answers):\n" + state.researchClarificationAnswer;
+      }
     } else if (stage === "implementer" || stage === "reviewer") {
       try {
         const planText = (await readIfExists(pathmod.join(root, ".ai-factory/PLAN.md"))) || "";
@@ -663,12 +826,14 @@ async function runStage(ctx, input, context, state) {
 
   let artifactContent = text;
   let researchMetadata = null;
+  let researchTextCache = "";
   if (stage === "researcher") {
     const researchAbs = pathmod.join(root, ".ai-factory", "RESEARCH.md");
     if (await exists(researchAbs)) {
       artifactContent = "**Full research report:** [.ai-factory/RESEARCH.md](" + researchAbs + ")\n\n" + text;
       try {
         const researchText = await readIfExists(researchAbs);
+        researchTextCache = researchText || "";
         if (researchText) {
           const markers = /<!-- aif:active-summary:start -->([\s\S]*?)<!-- aif:active-summary:end -->/.exec(researchText);
           if (markers) {
@@ -709,6 +874,9 @@ async function runStage(ctx, input, context, state) {
   try { await fsp.writeFile(timingsAbs, JSON.stringify(timings), "utf8"); } catch (e) {
     warnings.push("TIMINGS_WRITE_FAILED: " + String((e && e.message) || e));
   }
+  try { await writeTimingSummaryFile(root, timings, state); if (state) state.finalTimingNoticePosted = false; } catch (e) {
+    warnings.push("TIMING_SUMMARY_WRITE_FAILED: " + String((e && e.message) || e));
+  }
 
   const parts = parseSummaryParts(text || "");
   if (!parts.hasSummary) warnings.push("STAGE_SUMMARY_MISSING: using clean missing-summary fallback");
@@ -719,6 +887,8 @@ async function runStage(ctx, input, context, state) {
   const summaryRel = ".opencode/pipeline/pipeline-" + stage + "-summary.md";
   const summaryAbs = pathmod.join(root, summaryRel);
   const summaryMarkdown = renderStageSummary(stage, artifactAbs, artifact, duration, workLogBody, parts.summaryBody);
+  let researchClarification = null;
+  if (stage === "researcher") researchClarification = extractResearchClarification(parts.summaryBody || "", researchTextCache || "");
   try {
     await fsp.writeFile(summaryAbs, summaryMarkdown + "\n", "utf8");
   } catch (e) {
@@ -728,8 +898,15 @@ async function runStage(ctx, input, context, state) {
   if (researchMetadata) {
     result = "RESEARCH_METADATA: Updated=" + researchMetadata.updated + " | SHA256=" + researchMetadata.sha256 + "\n" + result;
   }
+  const childId = child && child.id ? child.id : null;
+  try {
+    const done = await postSyntheticSubagentNotice(ctx, context.sessionID, { stage, childId, summaryPath: summaryRel, duration, elapsedSeconds });
+    if (done && done.error) warnings.push("COMPLETION_NOTICE_FAILED: " + done.error);
+  } catch (e) {
+    warnings.push("COMPLETION_NOTICE_FAILED: " + String((e && e.message) || e));
+  }
   if (warnings.length) console.log("=== [" + stage + "] warnings ===\n" + warnings.join("\n"));
-  return { result, summaryBody: parts.summaryBody, workLogBody, warnings, elapsedSeconds, duration, hasSummary: parts.hasSummary, researchMetadata, summaryPath: summaryRel, summaryAbs, summaryMarkdown, childId: child && child.id ? child.id : null };
+  return { result, summaryBody: parts.summaryBody, workLogBody, warnings, elapsedSeconds, duration, hasSummary: parts.hasSummary, researchMetadata, researchClarification, summaryPath: summaryRel, summaryAbs, summaryMarkdown, timingSummaryPath: ".opencode/pipeline/pipeline-timing-summary.md", childId };
 }
 
 function recordStageResult(state, stage, input, result) {
@@ -769,6 +946,17 @@ function recordStageResult(state, stage, input, result) {
     if (status.includes("NEEDS_INPUT") || status.includes("READY")) state.initPreferencesPending = true;
   } else if (stage === "researcher") {
     state.researchCompleted = true;
+    const clar = result.researchClarification || extractResearchClarification(result.summaryBody || "", "");
+    if (clar && clar.needsClarification) {
+      state.researchClarificationPending = true;
+      state.researchClarificationAsked = false;
+      state.researchClarification = clar;
+      state.researchClarificationAnswer = "";
+    } else {
+      state.researchClarificationPending = false;
+      state.researchClarificationAsked = false;
+      state.researchClarification = null;
+    }
   } else if (stage === "planner") {
     state.planReady = status.includes("PLAN_READY");
   } else if (stage === "implementer") {
@@ -800,6 +988,10 @@ function validateStagePreconditions(state, stage, input) {
   if (!promptText) throw new Error("STAGE_PROMPT_REQUIRED: pipeline_stage requires a non-empty dynamic stage prompt for " + stage + ". Do not call pipeline_stage on a completed stage to obtain artifacts; read artifact files with Bun.file(path).text() instead.");
   if (stage === "init") {
     if (/APPLY_ANSWERS/i.test(promptText)) {
+      const alreadyReady = /\bREADY\b/i.test(String(state.initStatus || ""));
+      if (state.initSeen && alreadyReady && !state.initNeedsApply && !state.initContradictions) {
+        throw new Error("INIT_APPLY_NOT_REQUIRED: Init already reported READY for an existing stable project. Do not run init APPLY_ANSWERS or rewrite .ai-factory/** or AGENTS.md; ask any pending Init Clarification Gate questions, prepare the branch, then proceed directly to the Research stage question / planner.");
+      }
       if (state.initArchitecturePending && !state.initArchitectureAsked) {
         throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: Ask the user the aif-architecture questions (base pattern plus applicable variant/style/alignment policy with options) via question and wait for the answer before running init APPLY_ANSWERS.");
       }
@@ -836,6 +1028,9 @@ function validateStagePreconditions(state, stage, input) {
     if (state.researchDecision === "run" && !state.researchCompleted) {
       throw new Error("RESEARCH_REQUIRED: User chose Run research; run the researcher stage before planner.");
     }
+    if (state.researchClarificationPending && !state.researchClarificationAsked) {
+      throw new Error("RESEARCH_CLARIFICATION_REQUIRED: Researcher listed options/open questions (" + describeResearchClarification(state.researchClarification) + "). Ask the user the Research Clarification Gate question via question with ALL listed options and open questions, wait for the answer, then run planner with the chosen option.");
+    }
   }
   if (stage === "implementer" && !state.planReady) {
     throw new Error("PLAN_REQUIRED: Run planner and get PLAN_READY before implementer.");
@@ -861,19 +1056,58 @@ function isCommitGateQuestion(questions) {
   return /commit gate|approve.*commit|commit.*approve|approve the commit/i.test(s);
 }
 
-function questionHasTestsPolicy(questions) {
+function missingSetupQuestionParts(questions) {
   const s = questionSummary(questions);
-  return /test/i.test(s);
+  const missing = [];
+  if (!/UI language/i.test(s)) missing.push("aif setup UI language question");
+  if (!/artifact language/i.test(s)) missing.push("aif setup artifact language question");
+  if (!/generated files/i.test(s)) missing.push("aif setup generated files handling question");
+  return missing;
 }
 
-function questionHasArchitectureQuestion(questions) {
+function missingArchitectureQuestionParts(questions) {
   const s = questionSummary(questions);
-  return /architect/i.test(s) && /Layered Architecture|Structured Modules|Explicit Architecture|Microservices|architecture pattern|architecture type|pattern token|layers|structured/i.test(s);
+  const missing = [];
+  if (!/architect/i.test(s)) missing.push("architecture question");
+  for (const label of ["Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices"]) {
+    if (!s.includes(label)) missing.push(label + " option");
+  }
+  if (!/variant/i.test(s)) missing.push("structural variant/style policy");
+  if (!/style/i.test(s)) missing.push("action organization style");
+  if (!/alignment/i.test(s)) missing.push("alignment policy");
+  if (/Flat\s*\/\s*no structure|Flat Architecture|Minimal Architecture/i.test(s)) missing.push("remove non-canonical architecture option (Flat / no structure)");
+  return missing;
 }
 
-function questionHasContradictionQuestion(questions) {
+function missingPreferenceQuestionParts(questions) {
   const s = questionSummary(questions);
-  return /contradict/i.test(s) && /align|simplify|revise|resolve|update .*DESCRIPTION|architecture choice/i.test(s);
+  const missing = [];
+  if (!/(?:tests?[ \t]*policy|write tests|skip tests)/i.test(s)) missing.push("Tests policy");
+  if (!/\byes\b/i.test(s) || !/\bno\b/i.test(s)) missing.push("Tests policy Yes/No options");
+  if (!/logging/i.test(s)) missing.push("Logging");
+  if (!/documentation/i.test(s)) missing.push("Documentation policy");
+  if (!/(?:commit[ \t]*strategy|single commit|commit at end)/i.test(s)) missing.push("Commit strategy");
+  if (!/(?:methodology|implementation-first|test-driven)/i.test(s)) missing.push("Methodology");
+  return missing;
+}
+
+function missingBranchQuestionParts(state, questions) {
+  const pf = state.initPreflight || {};
+  if (pf.vcs !== "git" && pf.vcs !== "hg") return [];
+  const s = questionSummary(questions);
+  return /branch/i.test(s) ? [] : ["Branch question (create suggested branch / use current branch)"];
+}
+
+function missingContradictionQuestionParts(questions) {
+  const s = questionSummary(questions);
+  const missing = [];
+  if (!/contradict/i.test(s)) missing.push("quoted context contradictions");
+  if (!/DESCRIPTION/i.test(s)) missing.push("DESCRIPTION.md side of the contradiction");
+  if (!/(?:ARCHITECTURE|RULES|AGENTS|config)/i.test(s)) missing.push("ARCHITECTURE/RULES/AGENTS/config side of the contradiction");
+  if (!/Align implementation/i.test(s)) missing.push("align-and-update-DESCRIPTION/RULES resolution option");
+  if (!/Simplify\/replace architecture/i.test(s)) missing.push("simplify/replace-architecture resolution option");
+  if (!/Revise architecture/i.test(s)) missing.push("revise-architecture resolution option");
+  return missing;
 }
 
 function selectedAnswers(resultTextValue) {
@@ -919,7 +1153,7 @@ function detectFastArchitectureToken(text) {
 
 function selectFastInitMode(stage, prompt, preflight, state) {
   if (stage !== "init" || !preflight) return "";
-  if (/ASSESS_ONLY/i.test(prompt) && (preflight.missingRequired || []).length > 0) return "assess";
+  if (/ASSESS_ONLY/i.test(prompt)) return "assess";
   if (/APPLY_ANSWERS/i.test(prompt)) {
     const answerText = [...((state && state.initAnswers) || []).map((a) => a.answer), prompt].join(" ");
     if (detectFastArchitectureToken(answerText)) return "apply";
@@ -945,6 +1179,7 @@ function nextRequiredAction(state) {
   if (state.initPreferencesPending && !state.initPreferencesAsked) return "Init Clarification Gate question";
   if (!state.researchDecision) return "Research stage question";
   if (state.researchDecision === "run" && !state.researchCompleted) return "researcher";
+  if (state.researchClarificationPending && !state.researchClarificationAsked) return "Research Clarification Gate question";
   if (!state.planReady) return "planner";
   if (!state.implementCompleted) return "implementer";
   if (state.reviewFixPending) return "implementer fix";
@@ -991,8 +1226,20 @@ const PipelineController = async (ctx) => {
             }
             const run = await runStage(ctx, { stage, prompt: promptText, resetTimings: Boolean(input?.resetTimings) }, context || {}, state);
             recordStageResult(state, stage, input, run);
-            state.lastStageNotice = { stage, childId: run.childId, summaryPath: run.summaryPath, summaryMarkdown: run.summaryMarkdown, duration: run.duration, elapsedSeconds: run.elapsedSeconds };
-            return { content: run.result, metadata: { stage, summaryPath: run.summaryPath, sessionID: run.childId || null, duration: run.duration, elapsedSeconds: run.elapsedSeconds } };
+            if (!nextRequiredAction(state)) {
+              try {
+                const root = await resolveProjectRoot(ctx, sid);
+                const timing = await ensureTimingSummary(root, state);
+                const ev = { result: run.result };
+                appendFinalTimingToResult(ev, timing);
+                run.result = ev.result;
+                if (!state.finalTimingNoticePosted) {
+                  const res = await postSyntheticFinalTimingNotice(ctx, sid, { markdown: timing.markdownTrimmed, summaryPath: timing.rel });
+                  if (res && res.ok) state.finalTimingNoticePosted = true;
+                }
+              } catch (e) {}
+            }
+            return { content: run.result, metadata: { stage, summaryPath: run.summaryPath, timingSummaryPath: run.timingSummaryPath, sessionID: run.childId || null, duration: run.duration, elapsedSeconds: run.elapsedSeconds } };
           }
         });
       });
@@ -1034,32 +1281,48 @@ const PipelineController = async (ctx) => {
             if (!stageCall && next && !/question$/i.test(next)) {
               const branchAllowed = /(?:git\s+(?:checkout\s+-b|branch\s+--list|check-ref-format|branch\s+--show-current|rev-parse)|hg\s+(?:branch|branches|root))/.test(code);
               const utilAllowed = /tools\.shell\s*\(\s*\{\s*command\s*:\s*["'`]pwd/.test(code);
-              if (!branchAllowed && !utilAllowed) {
+              const readOnlyAllowed = /(?:\bBun\.file\s*\(|\btools\.read\s*\()/.test(code) && !/\b(?:tools\.write|tools\.edit|Bun\.write|tools\.shell|tools\.pipeline_stage|agent)\s*\(/.test(code);
+              if (!branchAllowed && !utilAllowed && !readOnlyAllowed) {
                 throw new Error("NEXT_STAGE_REQUIRED: Next required pipeline step is " + next + ". Do not fabricate a Stage Summary or skip stages. Run it via tools.pipeline_stage({ stage: ..., prompt: ..., resetTimings: false }) or its required question first, then continue.");
               }
             }
           }
           if (event.tool === "question") {
-            const initFormNeeded = (state.initPreferencesPending && !state.initPreferencesAsked) || (state.initArchitecturePending && !state.initArchitectureAsked) || (state.initContradictionPending && !state.initContradictionAsked);
-            if (initFormNeeded) {
-              const canonicalQuestions = buildInitQuestionFields(state.initPreflight || {}, { contradictions: state.initContradictionPending ? state.initContradictions : "" });
-              event.input = { ...(event.input || {}), questions: canonicalQuestions };
-              state.initInjectedQuestions = canonicalQuestions;
-            }
             const questions = event.input?.questions;
-            if (state.initPreferencesPending && !state.initPreferencesAsked) {
-              if (!questionHasTestsPolicy(questions)) {
-                throw new Error("INIT_PREFERENCES_REQUIRED: The Plan Preference Questions question must include the Tests policy (Yes/No) along with Logging, Documentation, Commit strategy, and Methodology.");
+            if (state.initArchitecturePending && !state.initArchitectureAsked) {
+              const missing = missingArchitectureQuestionParts(questions);
+              if (missing.length) {
+                throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: The Init Clarification Gate question is incomplete; missing: " + missing.join(", ") + ". Ask the harvested aif-architecture questions (base pattern with ALL options Layered Architecture / Structured Modules / Explicit Architecture / Microservices plus variant, style, and alignment policy) in ONE question form; never choose architecture silently or pass extra guidance/presets.");
               }
             }
-            if (state.initArchitecturePending && !state.initArchitectureAsked) {
-              if (!questionHasArchitectureQuestion(questions)) {
-                throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: The Init Clarification Gate question must include the aif-architecture questions with options: base pattern (Layered Architecture, Structured Modules, Explicit Architecture, Microservices) plus applicable variant/style/alignment policy; never choose architecture silently.");
+            if (state.initPreferencesPending && !state.initPreferencesAsked) {
+              const archMissing = missingArchitectureQuestionParts(questions);
+              if (archMissing.length) {
+                throw new Error("INIT_ARCHITECTURE_QUESTION_REQUIRED: The Init Clarification Gate question is incomplete; missing: " + archMissing.join(", ") + ". Ask the harvested aif-architecture questions (base pattern with ALL options Layered Architecture / Structured Modules / Explicit Architecture / Microservices plus variant, style, and alignment policy) together with aif setup and Plan Preference Questions in ONE question form; never choose architecture silently or pass extra guidance/presets.");
+              }
+              const setupMissing = missingSetupQuestionParts(questions);
+              if (setupMissing.length) {
+                throw new Error("INIT_SETUP_QUESTION_REQUIRED: The Init Clarification Gate question is incomplete; missing the harvested aif setup questions: " + setupMissing.join(", ") + ". Ask ALL setup questions (UI language, artifact language, generated files handling) plus architecture, Plan Preference Questions (incl. Tests policy), and branch in ONE question form; never skip them.");
+              }
+              const prefMissing = missingPreferenceQuestionParts(questions);
+              if (prefMissing.length) {
+                throw new Error("INIT_PREFERENCES_REQUIRED: The Plan Preference Questions form is incomplete; missing: " + prefMissing.join(", ") + ". Include Tests policy (Yes/No) along with Logging, Documentation policy, Commit strategy, and Methodology in the same question form; never skip questions.");
+              }
+              const branchMissing = missingBranchQuestionParts(state, questions);
+              if (branchMissing.length) {
+                throw new Error("INIT_BRANCH_QUESTION_REQUIRED: Repository VCS is " + (state.initPreflight?.vcs || "unknown") + "; include the Branch question (create suggested branch or use current branch) in the same init question form.");
               }
             }
             if (state.initContradictionPending && !state.initContradictionAsked) {
-              if (!questionHasContradictionQuestion(questions)) {
-                throw new Error("INIT_CONTRADICTION_QUESTION_REQUIRED: The question must quote the context contradictions and offer resolution options (align implementation to the selected architecture and update DESCRIPTION/RULES, simplify/replace architecture to match DESCRIPTION, revise architecture choice).");
+              const missing = missingContradictionQuestionParts(questions);
+              if (missing.length) {
+                throw new Error("INIT_CONTRADICTION_QUESTION_REQUIRED: The contradiction resolution question is incomplete; missing: " + missing.join(", ") + ". Quote the context contradictions and offer the resolution options: align implementation to the selected architecture and update DESCRIPTION/RULES, simplify/replace architecture to match DESCRIPTION, revise architecture choice.");
+              }
+            }
+            if (state.researchClarificationPending && !state.researchClarificationAsked) {
+              const v = validateResearchClarificationQuestion(questions, state.researchClarification);
+              if (!v.ok) {
+                throw new Error("RESEARCH_CLARIFICATION_INVALID: The Research Clarification Gate question MUST include ALL researcher options and open questions (missing: " + v.missing.join(" | ") + "). Ask one question form with every listed option and open question plus recommended defaults, then wait for the user's choice; the chosen option is binding for planner.");
               }
             }
             if (isResearchQuestion(questions)) {
@@ -1079,30 +1342,47 @@ const PipelineController = async (ctx) => {
         try {
           if (!event || event.agent !== "pipeline" || !event.sessionID || event.status !== "completed") return;
           const state = getState(event.sessionID);
-          if (event.tool === "execute" && state.lastStageNotice) {
-            const info = state.lastStageNotice;
-            state.lastStageNotice = null;
-            try {
-              const root = await resolveProjectRoot(ctx, event.sessionID);
-              const res = await postSyntheticSubagentNotice(ctx, event.sessionID, info);
-              if (!res.ok && !res.skipped) console.log("=== [pipeline] synthetic notice warning ===\n" + (res.error || res.stderr || res.stdout || "failed"));
-            } catch (e) {}
+          if (event.tool === "execute") {
+            const code = String(event.input?.code || "");
+            const timingRelated = /pipeline-timing-summary\.md|pipeline-timings\.json/.test(code);
+            const commitRelated = /\b(?:git|hg)\b[^\n;|&]*\bcommit\b/.test(code);
+            const allDone = !nextRequiredAction(state);
+            if (timingRelated || commitRelated || allDone) {
+              try {
+                const root = await resolveProjectRoot(ctx, event.sessionID);
+                const timing = await ensureTimingSummary(root, state);
+                appendFinalTimingToResult(event, timing);
+                if (!state.finalTimingNoticePosted) {
+                  const res = await postSyntheticFinalTimingNotice(ctx, event.sessionID, { markdown: timing.markdownTrimmed, summaryPath: timing.rel });
+                  if (res && res.ok) state.finalTimingNoticePosted = true;
+                }
+              } catch (e) {}
+            }
           }
           if (event.tool === "question") {
-            const questions = state.initInjectedQuestions || event.input?.questions;
-            state.initInjectedQuestions = null;
+            const questions = event.input?.questions;
             const answerText = resultText(event.result);
-            if (!isResearchQuestion(questions) && !isCommitGateQuestion(questions)) {
+            let clarAskedNow = false;
+            if (state.researchClarificationPending && !state.researchClarificationAsked) {
+              const v = validateResearchClarificationQuestion(questions, state.researchClarification);
+              if (v.ok) {
+                clarAskedNow = true;
+                state.researchClarificationAsked = true;
+                const chosen = selectedAnswers(answerText);
+                state.researchClarificationAnswer = chosen.length ? chosen.join(" | ") : answerText;
+              }
+            }
+            if (!isResearchQuestion(questions) && !isCommitGateQuestion(questions) && !clarAskedNow) {
               const pairs = parseQuestionAnswerPairs(questions, answerText);
               if (pairs.length) state.initAnswers = [...(state.initAnswers || []), ...pairs];
             }
-            if (state.initPreferencesPending && !state.initPreferencesAsked && questionHasTestsPolicy(questions)) {
+            if (state.initPreferencesPending && !state.initPreferencesAsked && missingPreferenceQuestionParts(questions).length === 0) {
               state.initPreferencesAsked = true;
             }
-            if (state.initArchitecturePending && !state.initArchitectureAsked && questionHasArchitectureQuestion(questions)) {
+            if (state.initArchitecturePending && !state.initArchitectureAsked && missingArchitectureQuestionParts(questions).length === 0) {
               state.initArchitectureAsked = true;
             }
-            if (state.initContradictionPending && !state.initContradictionAsked && questionHasContradictionQuestion(questions)) {
+            if (state.initContradictionPending && !state.initContradictionAsked && missingContradictionQuestionParts(questions).length === 0) {
               state.initContradictionAsked = true;
             }
             if (isResearchQuestion(questions)) {
@@ -1123,20 +1403,39 @@ const PipelineController = async (ctx) => {
     if (ctx && typeof ctx.permission?.hook === "function") {
       const permReg = await ctx.permission.hook("evaluate", (event) => {
         try {
-          if (!event || event.agent !== "pipeline" || !event.sessionID) return;
+          if (!event || !event.sessionID) return;
           if (event.action !== "shell") return;
-          const state = getState(event.sessionID);
+          const isPipeline = event.agent === "pipeline";
+          const mappedParent = childToParent.get(String(event.sessionID));
+          const isStageAgent = STAGE_AGENTS.has(event.agent) || Boolean(mappedParent);
+          if (!isPipeline && !isStageAgent) return;
+          const state = getState(mappedParent || event.sessionID);
           const resources = Array.isArray(event.resources) ? event.resources.map(String) : [];
+          const stageWrites = new Set(["add", "commit", "amend", "reset", "clean", "checkout", "switch", "merge", "rebase", "cherry-pick", "revert", "stash", "rm", "mv", "tag", "remove", "strip", "rollback", "update", "backout", "purge", "forget", "graft", "histedit"]);
+          const pipelineWrites = new Set(["add", "commit", "amend"]);
           for (const cmd of resources) {
-            if (/\b(git|hg)\s+push\b/.test(cmd)) {
-              event.effect = "deny";
-              event.message = "PUSH_FORBIDDEN: The pipeline must never push.";
-              return;
-            }
-            if (/\b(git|hg)\s+(add|commit|amend)\b/.test(cmd) && !state.commitApproved) {
-              event.effect = "deny";
-              event.message = "COMMIT_APPROVAL_REQUIRED: Ask the user the Commit Gate question and receive explicit approval before staging or committing files.";
-              return;
+            for (const call of vcsCalls(cmd)) {
+              const sub = call.sub;
+              if (!sub) continue;
+              if (sub === "push") {
+                event.effect = "deny";
+                event.message = "PUSH_FORBIDDEN: The pipeline must never push.";
+                return;
+              }
+              if (isStageAgent) {
+                const initAllowedStageAdd = sub === "add" && event.agent === "init";
+                if (stageWrites.has(sub) && !initAllowedStageAdd) {
+                  event.effect = "deny";
+                  event.message = "STAGE_VCS_WRITE_FORBIDDEN: Stage agents may run dependency-acquisition and read-only git/hg commands only (clone, fetch, submodule, ls-remote, status, log, diff, rev-parse, show); never add/commit/amend/push/reset/clean/checkout or otherwise modify history/working tree. Commit is orchestrator-only after explicit Commit Gate approval.";
+                  return;
+                }
+              } else if (isPipeline) {
+                if (pipelineWrites.has(sub) && !state.commitApproved) {
+                  event.effect = "deny";
+                  event.message = "COMMIT_APPROVAL_REQUIRED: Ask the user the Commit Gate question and receive explicit approval before staging or committing files.";
+                  return;
+                }
+              }
             }
           }
         } catch (e) {}

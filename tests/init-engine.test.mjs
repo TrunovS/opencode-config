@@ -11,6 +11,8 @@ import {
   mergeIgnoreContent,
   buildAssessReport,
   buildApplyReport,
+  isInitializedReady,
+  runAssess,
   runApply
 } from "../lib/init-engine.js";
 
@@ -168,4 +170,56 @@ test("init engine runApply generates, stages, and verifies context files without
     assert.match(status, /A  \.gitignore/);
     assert.match(res.report, /stableIgnored=none; workingIgnored=all/);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("init engine detects initialized stable projects and returns READY with complete task questions", async () => {
+  const requiredFiles = Object.fromEntries(REQUIRED_FILES.map((f) => [f, true]));
+  const readyPreflight = {
+    projectRoot: "/tmp/existing-project",
+    vcs: "git",
+    branch: "main",
+    tree: "clean",
+    suggestedBranch: "feature/new-task",
+    requiredFiles,
+    missingRequired: [],
+    skillsInstalled: true,
+    skillPaths: { aif: "/tmp/existing-project/.opencode/skills/aif/SKILL.md" },
+    ignoreFileExists: true,
+    ignorePlan: { file: ".gitignore", exists: true, missingLines: [], appendLines: [], removeLines: [] },
+    workingIgnored: { ".opencode/": true, ".ai-factory/PLAN.md": true, ".ai-factory/RESEARCH.md": true },
+    stableIgnored: [],
+    trackedStable: [...REQUIRED_FILES, ".gitignore"]
+  };
+  assert.equal(isInitializedReady(readyPreflight), true);
+  assert.equal(isInitializedReady({ ...readyPreflight, vcs: "hg", workingIgnored: { ".opencode/": true, ".ai-factory working": true }, stableIgnored: [] }), true);
+  assert.equal(isInitializedReady({ ...readyPreflight, skillsInstalled: false }), false);
+  assert.equal(isInitializedReady({ ...readyPreflight, ignorePlan: { ...readyPreflight.ignorePlan, missingLines: [".ai-factory/*"] } }), false);
+  assert.equal(isInitializedReady({ ...readyPreflight, ignorePlan: { ...readyPreflight.ignorePlan, removeLines: [".ai-factory/"] } }), false);
+  assert.equal(isInitializedReady({ ...readyPreflight, trackedStable: REQUIRED_FILES.slice(1) }), false);
+  assert.equal(isInitializedReady({ ...readyPreflight, requiredFiles: { ...requiredFiles, [REQUIRED_FILES[0]]: false }, missingRequired: [REQUIRED_FILES[0]] }), false);
+
+  const report = buildAssessReport(readyPreflight, { initializedReady: true });
+  assert.match(report, /^INIT_STATUS: READY/);
+  assert.match(report, /- Status: INIT_STATUS: READY/);
+  assert.match(report, /- Mode: ASSESS_ONLY/);
+  assert.match(report, /- Files changed: None/);
+  assert.match(report, /- Missing\/Incomplete: None/);
+  assert.match(report, /- Architecture Questions: Base architecture pattern: Layered Architecture \(layers\)/);
+  assert.match(report, /- Contradictions: None \(existing stable context reused; no re-assessment\)/);
+  assert.match(report, /- Questions: .*Tests policy:.*Logging level:.*Documentation policy:.*Commit strategy:.*Development methodology:/);
+  assert.match(report, /- Branch question: Repository is on branch main/);
+  assert.match(report, /Existing initialized project; required context is present and stable; stable context was not re-read or re-assessed/);
+  assert.match(report, /skipped stable context\/skill re-reads and prepared new-task questions only/);
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-init-ready-test-"));
+  try {
+    const skill = path.join(root, ".opencode/skills/aif/SKILL.md");
+    await fs.mkdir(path.dirname(skill), { recursive: true });
+    await fs.writeFile(skill, "# aif\n", "utf8");
+    const result = await runAssess(root, { preflight: { ...readyPreflight, projectRoot: root } });
+    assert.equal(result.status, "READY");
+    assert.match(result.report, /^INIT_STATUS: READY/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

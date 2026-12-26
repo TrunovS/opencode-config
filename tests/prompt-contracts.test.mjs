@@ -290,18 +290,33 @@ test("pipeline deterministic Stage Summary protocol and init final message full 
   has(init, "The pipeline reads only your final (last) assistant message");
 });
 
-test("implementer: full project read/write freedom, transient-permission fallback, VCS safety", () => {
+test("implementer: full project read/write freedom, transient-permission fallback, dependency-only VCS", () => {
   assert.match(implementer, /action: read\n\s+resource: "\*"\n\s+effect: allow/);
   assert.match(implementer, /action: edit\n\s+resource: "\*"\n\s+effect: allow/);
   assert.match(implementer, /action: shell\n\s+resource: "\*"\n\s+effect: allow/);
   has(implementer, "full read/write/build/test freedom inside the project directory");
   has(implementer, "Permission.DeclinedError");
   has(implementer, "Temporary debug/repro files are allowed");
-  has(implementer, "Never run any git/hg command");
+  assert.ok(!implementer.includes("Never run any git/hg command"));
   assert.ok(!implementer.includes("One file mutation at a time"));
   assert.ok(!implementer.includes("Never copy large code blocks into `/tmp`"));
-  assert.match(implementer, /action: shell\n\s+resource: "git \*"\n\s+effect: deny/);
-  assert.match(implementer, /action: shell\n\s+resource: "hg \*"\n\s+effect: deny/);
+  assert.ok(!/resource: "git \*"\n\s+effect: deny/.test(implementer), "blanket git deny must be removed");
+  assert.ok(!/resource: "hg \*"\n\s+effect: deny/.test(implementer), "blanket hg deny must be removed");
+  const rule = (resource, effect) => {
+    const esc = resource.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.match(implementer, new RegExp('resource: "' + esc + '"\n\\s+effect: ' + effect), resource + " should be " + effect);
+  };
+  for (const r of ["git clone*", "git fetch*", "git submodule*", "git ls-remote*", "git status*", "git log*", "git diff*", "git rev-parse*", "git show*", "hg clone*", "hg incoming*", "hg pull*", "hg status*", "hg log*", "hg diff*", "hg id*", "hg paths*", "hg root*"]) rule(r, "allow");
+  for (const r of ["git add*", "git commit*", "git amend*", "git push*", "git reset*", "git clean*", "git checkout*", "git switch*", "git merge*", "git rebase*", "git cherry-pick*", "git revert*", "git stash*", "git tag*", "git rm*", "git mv*", "hg add*", "hg commit*", "hg amend*", "hg push*", "hg strip*", "hg rollback*", "hg update*", "hg merge*", "hg rebase*", "hg graft*", "hg backout*", "hg purge*", "hg forget*", "hg remove*", "hg tag*", "hg histedit*"]) rule(r, "deny");
+  has(implementer, "VCS commands are limited to dependency acquisition and read-only inspection");
+  has(implementer, "git clone");
+  has(implementer, "git fetch");
+  has(implementer, "git submodule");
+  has(implementer, "git ls-remote");
+  has(implementer, "NEVER run `git add`, `git commit`, `git commit --amend`, `git push`, `git reset`, `git clean`, `git checkout`");
+  has(implementer, "ENFORCED BY PERMISSIONS + CONTROLLER");
+  has(implementer, "controller permission hook enforces them for every stage agent");
+  has(implementer, "Only the pipeline orchestrator performs the single approved commit at the final Commit Gate");
 });
 test("init: performance discipline batches work, bounds skill reads, avoids full re-reads, and uses helper for config", () => {
   has(init, "### Performance Discipline (local models — optimize turns, input, output)");
@@ -339,4 +354,88 @@ test("init and researcher read only targeted sections and skip stale artifacts",
   has(researcher, "cap at 3 searches and 1 doc fetch total");
   has(researcher, "if a fetch fails/stalls, do not retry it");
   has(researcher, "under ~900 words / ~1,200 output tokens");
+});
+
+
+test("pipeline: final timing table is canonical, injected, mandatory, and includes skipped rows", () => {
+  has(pipeline, ".opencode/pipeline/pipeline-timing-summary.md");
+  has(pipeline, "FINAL_TIMING_TABLE_REQUIRED");
+  has(pipeline, "MANDATORY — NEVER OMIT");
+  has(pipeline, "MUST include the complete timing table verbatim");
+  has(pipeline, "omitting the table");
+  has(pipeline, "researcher (skipped)");
+  has(pipeline, "**Total stage time:**");
+  assert.ok(!pipeline.includes('const timingsPath = ".opencode/pipeline/pipeline-timings.json"'), "old model-computed timing script removed");
+  const ctl = readConfigFile("plugins/pipeline-controller.js");
+  has(ctl, ".opencode/pipeline/pipeline-timing-summary.md");
+  has(ctl, "FINAL_TIMING_TABLE_REQUIRED");
+  has(ctl, "buildTimingSummaryMarkdown");
+  has(ctl, "| researcher (skipped) | — |");
+  has(ctl, "postSyntheticFinalTimingNotice");
+  has(ctl, "appendFinalTimingToResult");
+  has(ctl, "timingRelated");
+  has(ctl, "commitRelated");
+});
+
+test("pipeline: live running/completion subagent links and research clarification gate are controller-enforced", () => {
+  const ctl = readConfigFile("plugins/pipeline-controller.js");
+  has(ctl, "postSyntheticRunningNotice");
+  has(ctl, "postSyntheticSubagentNotice");
+  has(ctl, 'agent: info.stage + " event"');
+  has(ctl, 'state: "running"');
+  has(ctl, 'state: "completed"');
+  has(ctl, "click to watch subagent session");
+  has(ctl, "Stage Summary (");
+  has(ctl, "RESEARCH_CLARIFICATION_REQUIRED");
+  has(ctl, "RESEARCH_CLARIFICATION_INVALID");
+  has(ctl, "RESEARCH_CLARIFICATION_ANSWER");
+  has(ctl, "researchClarificationPending");
+  has(ctl, "validateResearchClarificationQuestion");
+  has(pipeline, "RESEARCH_CLARIFICATION_REQUIRED");
+  has(pipeline, "RESEARCH_CLARIFICATION_INVALID");
+  has(pipeline, "RESEARCH_CLARIFICATION_ANSWER");
+});
+
+test("controller rejects incomplete init question forms instead of silently mutating them", () => {
+  const ctl = readConfigFile("plugins/pipeline-controller.js");
+  assert.ok(!ctl.includes("event.input = { ...(event.input || {}), questions: canonicalQuestions }"), "question forms must not be silently replaced");
+  has(ctl, "INIT_SETUP_QUESTION_REQUIRED");
+  has(ctl, "INIT_ARCHITECTURE_QUESTION_REQUIRED");
+  has(ctl, "INIT_PREFERENCES_REQUIRED");
+  has(ctl, "INIT_BRANCH_QUESTION_REQUIRED");
+  has(ctl, "INIT_CONTRADICTION_QUESTION_REQUIRED");
+  has(ctl, "missingSetupQuestionParts");
+  has(ctl, "missingArchitectureQuestionParts");
+  has(ctl, "missingPreferenceQuestionParts");
+  has(ctl, "missingBranchQuestionParts");
+  has(ctl, "missingContradictionQuestionParts");
+  has(pipeline, "Never mutate/replace a compressed or incomplete question form");
+  has(pipeline, "INIT_SETUP_QUESTION_REQUIRED");
+  has(pipeline, "INIT_PREFERENCES_REQUIRED");
+});
+
+test("controller permission hook enforces commit/push rules for every stage agent", () => {
+  const ctl = readConfigFile("plugins/pipeline-controller.js");
+  has(ctl, "STAGE_AGENTS.has(event.agent)");
+  has(ctl, "childToParent");
+  has(ctl, "STAGE_VCS_WRITE_FORBIDDEN");
+  has(ctl, "PUSH_FORBIDDEN");
+  has(ctl, "COMMIT_APPROVAL_REQUIRED");
+  has(ctl, "const stageWrites = new Set(");
+  has(ctl, "const pipelineWrites = new Set(");
+  has(ctl, "function vcsCalls(command)");
+  has(ctl, "function vcsCalls(command)");
+});
+
+test("existing initialized project init fast path and redundant APPLY guard", () => {
+  const ctl = readConfigFile("plugins/pipeline-controller.js");
+  const eng = readConfigFile("lib/init-engine.js");
+  has(ctl, 'if (/ASSESS_ONLY/i.test(prompt)) return "assess"');
+  has(ctl, "INIT_APPLY_NOT_REQUIRED");
+  has(eng, "export function isInitializedReady(preflight = {})");
+  has(eng, "initializedReady");
+  has(eng, "skipped stable context/skill re-reads and prepared new-task questions only");
+  has(pipeline, "Existing initialized project fast path");
+  has(pipeline, "INIT_APPLY_NOT_REQUIRED");
+  has(init, "already-initialized stable project");
 });
