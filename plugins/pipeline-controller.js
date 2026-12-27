@@ -6,6 +6,8 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { extractResearchActive, parseVerificationCommands, buildVerifyScript, buildResearcherBrief, buildPlannerBrief, summarizeReviewFacts, extractPlanFileList, extractResearchClarification, validateResearchClarificationQuestion, describeResearchClarification } from "../lib/stage-helpers.js";
+import { buildPendingQuestionSpec, validatePlanText, buildReviewerRecommendationsSpec, buildCommitGateSpec, buildDiffCommentsSpec, buildReviewFixesSpec, buildBranchRecoverySpec, extractPlanCommitMessage, extractReviewerRecommendations, parseBranchChoice, computeCommitFiles, validateBranchName } from "../lib/pipeline-engine.js";
+import { runAssess, runApply } from "../lib/init-engine.js";
 
 const STAGES = ["init", "researcher", "planner", "implementer", "reviewer"];
 const STAGE_AGENTS = new Set(STAGES);
@@ -65,13 +67,45 @@ function defaultTaskState() {
     reviewApproved: false,
     reviewFixPending: false,
     reviewRereviewPending: false,
+    reviewRecommendationsPending: false,
+    reviewRecommendationsAsked: false,
+    reviewRecommendations: "",
+    reviewFixAsked: false,
+    reviewFixDeclined: false,
+    reviewFixText: "",
+    reviewFixSource: "",
+    reviewRecommendationRounds: 0,
+    reviewRecommendationHistory: [],
+    reviewRecommendationSnapshot: "",
+    reviewRecommendationNote: "",
+    diffReviewPhase: false,
+    diffReviewResumeAfterFix: false,
+    diffReviewSnapshotReady: false,
+    diffReviewPatchPath: "",
+    diffReviewJsonPath: "",
+    diffReviewVcs: "",
+    diffReviewFixRounds: 0,
+    diffReviewComments: [],
+    diffReviewPromptText: "",
+    diffReviewPromptMessageID: "",
+    pipelineStopped: false,
+    stopReason: "",
+    goal: "",
     commitApproved: false,
+    commitGateAsked: false,
+    commitDeclined: false,
+    commitDone: false,
+    commitGateFiles: [],
+    commitGateMessage: "",
+    commitGateError: "",
+    commitHash: "",
+    commitBranch: "",
+    selectedBranch: "",
     initAnswers: [],
     initGoal: "",
     initPreflight: null,
     initContradictions: "",
     lastChildId: null,
-    commitDone: false,
     finalTimingNoticePosted: false
   };
 }
@@ -83,6 +117,79 @@ function getState(sessionID) {
     states.set(sessionID, s);
   }
   return s;
+}
+
+const STATE_FILE_REL = ".opencode/pipeline/pipeline-state.json";
+
+async function loadPersistedState(root, sessionID) {
+  const state = getState(sessionID);
+  if (state._loaded) return state;
+  try {
+    const raw = await fsp.readFile(pathmod.join(root, STATE_FILE_REL), "utf8");
+    const all = JSON.parse(raw);
+    const saved = all && all[sessionID];
+    if (saved && typeof saved === "object") {
+      const def = defaultTaskState();
+      for (const k of Object.keys(def)) if (Object.prototype.hasOwnProperty.call(saved, k)) state[k] = saved[k];
+    }
+  } catch (e) {}
+  state._loaded = true;
+  return state;
+}
+
+async function persistState(root, sessionID, state) {
+  try {
+    const p = pathmod.join(root, STATE_FILE_REL);
+    await fsp.mkdir(pathmod.dirname(p), { recursive: true });
+    let all = {};
+    try {
+      const raw = await fsp.readFile(p, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") all = parsed;
+    } catch (e) {}
+    const copy = {};
+    const def = defaultTaskState();
+    for (const k of Object.keys(def)) copy[k] = state[k];
+    all[sessionID] = copy;
+    await fsp.writeFile(p, JSON.stringify(all, null, 2), "utf8");
+  } catch (e) {}
+}
+
+async function writePendingQuestionSpec(root, state) {
+  const rel = ".opencode/pipeline/pipeline-pending-question.json";
+  const abs = pathmod.join(root, rel);
+  try {
+    let spec = buildPendingQuestionSpec(state.initPreflight || null, state);
+    if (!spec && state.reviewRecommendationsPending && !state.reviewRecommendationsAsked) {
+      spec = buildReviewerRecommendationsSpec(state.reviewRecommendations || "");
+    }
+    if (!spec && state.reviewFixPending && !state.reviewFixAsked) {
+      spec = buildReviewFixesSpec(state.reviewFixText || "");
+    }
+    if (!spec && state.reviewApproved && !state.reviewRecommendationsPending && !state.diffReviewPhase && !state.commitApproved && !state.commitGateAsked && !state.commitDeclined && !state.commitDone) {
+      const pf = state.initPreflight || {};
+      const vcs = pf.vcs || "none";
+      if (vcs === "git" || vcs === "hg") {
+        const facts = await collectCommitGateFacts(root, state, vcs);
+        if (facts.ok) {
+          state.commitGateFiles = facts.files;
+          state.commitGateMessage = facts.message;
+          state.commitGateError = "";
+          spec = buildCommitGateSpec({ branch: facts.branch, files: facts.files, message: facts.message, note: state.reviewRecommendationNote || "" });
+        } else {
+          state.commitGateFiles = [];
+          state.commitGateError = facts.error || "COMMIT_GATE_NOT_REACHED";
+        }
+      }
+    }
+    if (spec && Array.isArray(spec.questions) && spec.questions.length) {
+      await fsp.mkdir(pathmod.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs, JSON.stringify(spec, null, 2), "utf8");
+      return { spec, rel };
+    }
+    await removeIfExists(abs);
+  } catch (e) {}
+  return null;
 }
 
 function contentText(value) {
@@ -231,13 +338,107 @@ function buildIgnorePlan(vcs, existingText) {
   };
 }
 
-function runVcsCommand(cmd, args, cwd, timeout = 3000) {
+function runVcsCommand(cmd, args, cwd, timeout = 3000, maxBuffer = 1024 * 1024) {
   try {
-    const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout, maxBuffer: 1024 * 1024 });
-    return { ok: r.status === 0, status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || "") };
+    const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout, maxBuffer });
+    return { ok: r.status === 0, status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || ""), error: r.error ? String(r.error.message || r.error) : "" };
   } catch (e) {
-    return { ok: false, status: null, stdout: "", stderr: String((e && e.message) || e) };
+    return { ok: false, status: null, stdout: "", stderr: String((e && e.message) || e), error: String((e && e.message) || e) };
   }
+}
+
+function isIgnoredSnapshotPath(relPath) {
+  const p = String(relPath || "").replace(/^.\//, "");
+  return !p || p === ".opencode/pipeline" || p.startsWith(".opencode/pipeline/");
+}
+
+function normalizeRecommendationText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[`*_~>#]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:;,.\-]+|[\s:;,.\-]+$/g, "")
+    .trim();
+}
+
+async function snapshotEntryFingerprint(rootAbs, relPath, code) {
+  const p = String(relPath || "").replace(/\\/g, "/");
+  try {
+    const abs = pathmod.resolve(rootAbs, p);
+    if (abs !== rootAbs && !abs.startsWith(rootAbs + pathmod.sep)) return code + ":" + p + ":outside";
+    const st = await fsp.stat(abs);
+    if (!st.isFile()) return code + ":" + p + ":nonfile";
+    const buf = await fsp.readFile(abs);
+    return code + ":" + p + ":" + crypto.createHash("sha256").update(buf).digest("hex");
+  } catch (e) {
+    return code + ":" + p + ":missing";
+  }
+}
+
+async function captureFallbackRepoSnapshot(rootAbs) {
+  const rows = [];
+  async function walk(dir, rel, depth) {
+    if (depth > 10 || rows.length > 5000) return;
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      const relPath = rel ? rel + "/" + ent.name : ent.name;
+      if (isIgnoredSnapshotPath(relPath)) continue;
+      if (ent.isDirectory()) {
+        if (/^(?:\.git|\.hg|node_modules|build|cmake-out|dist|target)$/.test(ent.name)) continue;
+        await walk(pathmod.join(dir, ent.name), relPath, depth + 1);
+      } else if (ent.isFile()) {
+        rows.push(await snapshotEntryFingerprint(rootAbs, relPath, "F"));
+      }
+    }
+  }
+  await walk(rootAbs, "", 0);
+  rows.sort();
+  return "fs|" + crypto.createHash("sha256").update(rows.join("\n"), "utf8").digest("hex");
+}
+
+// Deterministic fingerprint of project-visible working-tree changes (excluding pipeline artifacts and VCS-ignored files).
+// Used to detect whether an implementer recommendation pass actually changed repository files.
+async function captureRepoSnapshot(root) {
+  const rootAbs = pathmod.resolve(String(root || "."));
+  try {
+    if (await exists(pathmod.join(rootAbs, ".git"))) {
+      const r = runVcsCommand("git", ["status", "--porcelain=v1", "-z", "-uall"], rootAbs, 5000);
+      if (r && r.ok) {
+        const parts = String(r.stdout || "").split("\0");
+        const rows = [];
+        for (let i = 0; i < parts.length; i++) {
+          const rec = parts[i];
+          if (!rec) continue;
+          const code = rec.slice(0, 2);
+          const p = rec.slice(3);
+          if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") i++;
+          if (!p || isIgnoredSnapshotPath(p)) continue;
+          rows.push(await snapshotEntryFingerprint(rootAbs, p, code));
+        }
+        rows.sort();
+        return "git|" + crypto.createHash("sha256").update(rows.join("\n"), "utf8").digest("hex");
+      }
+    }
+    const hgMeta = pathmod.join(rootAbs, ".hg");
+    if (await exists(hgMeta)) {
+      const r = runVcsCommand("hg", ["status", "-mardu", "-0"], rootAbs, 5000);
+      if (r && r.ok) {
+        const parts = String(r.stdout || "").split("\0");
+        const rows = [];
+        for (const rec of parts) {
+          if (!rec || rec.length < 3) continue;
+          const code = rec[0];
+          const p = rec.slice(2);
+          if (!p || isIgnoredSnapshotPath(p)) continue;
+          rows.push(await snapshotEntryFingerprint(rootAbs, p, code));
+        }
+        rows.sort();
+        return "hg|" + crypto.createHash("sha256").update(rows.join("\n"), "utf8").digest("hex");
+      }
+    }
+  } catch (e) {}
+  try { return await captureFallbackRepoSnapshot(rootAbs); } catch (e) { return ""; }
 }
 
 async function detectVcsRoot(root) {
@@ -250,6 +451,338 @@ async function detectVcsRoot(root) {
     cur = parent;
   }
   return { vcs: "none", vcsRoot: null };
+}
+
+async function collectCommitGateFacts(root, state, vcsOverride = "") {
+  const pf = (state && state.initPreflight) || {};
+  let vcs = String(vcsOverride || pf.vcs || "none");
+  if (vcs !== "git" && vcs !== "hg") {
+    const detected = await detectVcsRoot(root);
+    if (detected.vcs === "git" || detected.vcs === "hg") vcs = detected.vcs;
+  }
+  if (vcs !== "git" && vcs !== "hg") return { ok: false, vcs: "none", error: "UNSUPPORTED_VCS: neither git nor Mercurial (hg) repository detected." };
+  const st = vcs === "git" ? runVcsCommand("git", ["status", "--short"], root) : runVcsCommand("hg", ["status", "-mardu"], root);
+  if (!st.ok || st.error) {
+    const detail = String(st.stderr || st.stdout || st.error || "status command failed").trim().slice(0, 500);
+    const error = "VCS_STATUS_FAILED: " + vcs + " status failed while preparing the Commit Gate" + (vcs === "hg" ? " (check .hgignore regex syntax; Mercurial defaults to regex and rejects invalid patterns)" : "") + ": " + detail;
+    return { ok: false, vcs, error };
+  }
+  const files = computeCommitFiles(st.stdout, vcs);
+  if (!files.length) {
+    const error = "COMMIT_GATE_NO_FILES: Review approved but " + vcs + " status reports no changed files to commit. Check the repository working tree and VCS ignore rules" + (vcs === "hg" ? " (Mercurial .hgignore defaults to regex; bare globs like *.o are invalid)" : "") + ".";
+    return { ok: false, vcs, error };
+  }
+  const planText = (await readIfExists(pathmod.join(root, ".ai-factory", "PLAN.md"))) || "";
+  const message = extractPlanCommitMessage(planText) || "chore: update project";
+  const br = vcs === "git" ? runVcsCommand("git", ["branch", "--show-current"], root) : runVcsCommand("hg", ["branch"], root);
+  const branch = (br.ok && br.stdout.trim()) || state.selectedBranch || pf.branch || "current";
+  return { ok: true, vcs, branch, files, message, statusOutput: st.stdout };
+}
+
+function normalizeDiffSide(value) {
+  const s = String(value || "").trim().toLowerCase();
+  if (!s) return "";
+  if (/^(?:addition|additions|added|new|right|after)$/.test(s)) return "new";
+  if (/^(?:deletion|deletions|deleted|old|left|before|remove|removed)$/.test(s)) return "old";
+  return s;
+}
+
+function normalizeCommentPath(value) {
+  return String(value || "").replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "").trim();
+}
+
+function normalizeReviewComments(raw) {
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== "object") continue;
+    const comment = String(item.comment ?? item.text ?? "").trim();
+    const pathValue = normalizeCommentPath(item.path ?? item.file ?? "");
+    if (!comment || !pathValue) continue;
+    const sel = item.selection && typeof item.selection === "object" ? item.selection : {};
+    const rawStart = sel.startLine ?? item.startLine ?? item.start ?? (Array.isArray(item.lines) ? item.lines[0] : undefined);
+    const rawEnd = sel.endLine ?? item.stopLine ?? item.endLine ?? item.end ?? item.stop ?? (Array.isArray(item.lines) ? item.lines[1] : undefined);
+    let start = Number(rawStart);
+    if (!Number.isFinite(start) || start < 1) start = 0;
+    let end = Number(rawEnd);
+    if (!Number.isFinite(end) || end < 1) end = start;
+    if (start && end && end < start) { const tmp = start; start = end; end = tmp; }
+    const side = normalizeDiffSide(sel.side ?? item.side ?? item.startSide);
+    const endSide = normalizeDiffSide(sel.endSide ?? item.endSide ?? item.end ?? side) || side;
+    const preview = String(item.preview ?? item.quote ?? "").replace(/\r/g, "").trim();
+    const entry = {
+      path: pathValue,
+      startLine: start || 0,
+      endLine: end || 0,
+      side: side || "",
+      endSide: endSide || "",
+      comment: comment.slice(0, 4000),
+      preview: preview.slice(0, 2000)
+    };
+    if (item.origin) entry.origin = String(item.origin).slice(0, 40);
+    if (item.id) entry.id = String(item.id).slice(0, 200);
+    out.push(entry);
+  }
+  return out;
+}
+
+function diffReviewCommentKey(c) {
+  return [c.id || "", c.path || "", c.startLine || 0, c.endLine || 0, c.side || "", c.endSide || "", c.comment || ""].join("|");
+}
+
+function mergeReviewComments(existing, incoming) {
+  const out = Array.isArray(existing) ? existing.slice() : [];
+  const seen = new Set(out.map(diffReviewCommentKey));
+  for (const c of incoming) {
+    const key = diffReviewCommentKey(c);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function clearDiffReviewPromptState(state) {
+  state.diffReviewComments = [];
+  state.diffReviewPromptText = "";
+  state.diffReviewPromptMessageID = "";
+}
+
+function formatDiffReviewCommentsForImplementer(comments, note) {
+  const list = Array.isArray(comments) ? comments : [];
+  const lines = ["User diff-review comments (explicit user-requested fixes from the diff review):"];
+  list.forEach((c, i) => {
+    const start = Number(c.startLine || 0) || 0;
+    const end = Number(c.endLine || c.startLine || 0) || start;
+    const loc = start ? (end && end !== start ? ":" + start + "-" + end : ":" + start) : "";
+    const sideBits = [];
+    if (c.side) sideBits.push(c.side + " side");
+    if (c.endSide && c.endSide !== c.side) sideBits.push(c.endSide + " side");
+    lines.push((i + 1) + ". " + c.path + loc + (sideBits.length ? " [" + sideBits.join(" -> ") + "]" : "") + " — " + c.comment);
+    if (c.preview) lines.push("   quoted: " + String(c.preview).replace(/\s+/g, " ").slice(0, 300));
+  });
+  const noteText = String(note || "").trim();
+  if (noteText) lines.push("", "Additional note from the user: " + noteText);
+  return lines.join("\n");
+}
+
+function isProceedToCommitGateText(text) {
+  const raw = String(text || "").trim();
+  if (!raw || raw.length > 160) return false;
+  const t = raw.toLowerCase().replace(/[.!?,;:]+$/g, "").replace(/\s+/g, " ").trim();
+  if (/^(?:proceed|continue|ready|done|looks good(?: to me)?|lgtm|go ahead|approve(?: commit)?|no comments?|none|skip(?: (?:review|comments))?|return to (?:the )?commit gate|back to (?:the )?commit gate|commit gate)(?: (?:please|thanks?|now|to (?:the )?commit gate))*$/.test(t)) return true;
+  return t.length <= 100 && /\b(?:proceed|continue|go|return|back|move on)\b.*\bcommit gate\b/.test(t);
+}
+
+function classifyDiffReviewPrompt(state) {
+  const comments = Array.isArray(state.diffReviewComments) ? state.diffReviewComments : [];
+  const note = String(state.diffReviewPromptText || "").trim();
+  if (comments.length) return { kind: "comments", comments, note: "" };
+  if (!note) return { kind: "none" };
+  if (isProceedToCommitGateText(note)) return { kind: "proceed" };
+  return { kind: "note", comments: [], note };
+}
+
+function splitSnapshotLines(content) {
+  const text = String(content || "");
+  if (!text) return { lines: [], noNewline: false, binary: false };
+  if (text.indexOf(String.fromCharCode(0)) !== -1) return { lines: [], noNewline: false, binary: true };
+  const noNewline = !text.endsWith("\n");
+  const body = noNewline ? text : text.slice(0, -1);
+  return { lines: body.split("\n"), noNewline, binary: false };
+}
+
+function buildAddSnapshotPatch(rel, content) {
+  const p = String(rel || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const parsed = splitSnapshotLines(content);
+  if (parsed.binary) return "diff --git a/" + p + " b/" + p + "\nnew file mode 100644\nBinary files /dev/null and b/" + p + " differ\n";
+  if (!parsed.lines.length) return "diff --git a/" + p + " b/" + p + "\nnew file mode 100644\n";
+  const out = ["diff --git a/" + p + " b/" + p, "new file mode 100644", "--- /dev/null", "+++ b/" + p, "@@ -0,0 +1," + parsed.lines.length + " @@"];
+  for (const line of parsed.lines) out.push("+" + line);
+  if (parsed.noNewline) out.push("\\ No newline at end of file");
+  return out.join("\n") + "\n";
+}
+
+function buildDeleteSnapshotPatch(rel, content) {
+  const p = String(rel || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const parsed = splitSnapshotLines(content);
+  if (parsed.binary) return "diff --git a/" + p + " b/" + p + "\ndeleted file mode 100644\nBinary files a/" + p + " and /dev/null differ\n";
+  if (!parsed.lines.length) return "diff --git a/" + p + " b/" + p + "\ndeleted file mode 100644\n";
+  const out = ["diff --git a/" + p + " b/" + p, "deleted file mode 100644", "--- a/" + p, "+++ /dev/null", "@@ -1," + parsed.lines.length + " +0,0 @@"];
+  for (const line of parsed.lines) out.push("-" + line);
+  if (parsed.noNewline) out.push("\\ No newline at end of file");
+  return out.join("\n") + "\n";
+}
+
+function parseGitStatusZ(output) {
+  const map = new Map();
+  const parts = String(output || "").split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const rec = parts[i];
+    if (!rec || rec.length < 4) continue;
+    const code = rec.slice(0, 2);
+    const p = normalizeCommentPath(rec.slice(3));
+    if (!p) continue;
+    map.set(p, code);
+    if (code[0] === "R" || code[0] === "C") i++;
+  }
+  return map;
+}
+
+function parseHgStatusZ(output) {
+  const map = new Map();
+  for (const rec of String(output || "").split("\0")) {
+    if (!rec || rec.length < 3) continue;
+    const code = rec[0];
+    const p = normalizeCommentPath(rec.slice(2));
+    if (p) map.set(p, code);
+  }
+  return map;
+}
+
+async function buildReviewPatch(root, vcs, files) {
+  const rootAbs = pathmod.resolve(root);
+  const list = Array.from(new Set((Array.isArray(files) ? files : []).map(normalizeCommentPath).filter(Boolean))).sort();
+  const chunks = [];
+  if (vcs === "git") {
+    const headRes = runVcsCommand("git", ["rev-parse", "--verify", "HEAD"], rootAbs, 5000);
+    const hasHead = Boolean(headRes.ok && !headRes.error);
+    const statusRes = runVcsCommand("git", ["status", "--porcelain=v1", "-z", "-uall"], rootAbs, 5000, 8 * 1024 * 1024);
+    if (!statusRes.ok || statusRes.error) {
+      return { ok: false, error: "VCS_STATUS_FAILED: git status failed while preparing the diff review snapshot: " + String(statusRes.stderr || statusRes.error || "").trim().slice(0, 400) };
+    }
+    const codeMap = parseGitStatusZ(statusRes.stdout);
+    for (const file of list) {
+      const abs = pathmod.resolve(rootAbs, file);
+      if (abs !== rootAbs && !abs.startsWith(rootAbs + pathmod.sep)) continue;
+      const code = codeMap.get(file) || "";
+      if (!hasHead || code === "??") {
+        if (await exists(abs)) chunks.push(buildAddSnapshotPatch(file, await fsp.readFile(abs, "utf8")));
+        continue;
+      }
+      const d = runVcsCommand("git", ["diff", "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "HEAD", "--", file], rootAbs, 15000, 16 * 1024 * 1024);
+      if (!d.ok || d.error) {
+        return { ok: false, error: "REVIEW_SNAPSHOT_FAILED: git diff failed for " + file + ": " + String(d.stderr || d.error || "").trim().slice(0, 300) };
+      }
+      if (d.stdout.trim()) chunks.push(d.stdout.endsWith("\n") ? d.stdout : d.stdout + "\n");
+    }
+    return { ok: true, patch: chunks.join(""), head: hasHead ? headRes.stdout.trim() : "" };
+  }
+  if (vcs === "hg") {
+    const statusRes = runVcsCommand("hg", ["status", "-mardu", "-0"], rootAbs, 5000, 8 * 1024 * 1024);
+    if (!statusRes.ok || statusRes.error) {
+      return { ok: false, error: "VCS_STATUS_FAILED: hg status failed while preparing the diff review snapshot (check .hgignore regex syntax; Mercurial defaults to regex): " + String(statusRes.stderr || statusRes.error || "").trim().slice(0, 400) };
+    }
+    const codeMap = parseHgStatusZ(statusRes.stdout);
+    for (const file of list) {
+      const abs = pathmod.resolve(rootAbs, file);
+      if (abs !== rootAbs && !abs.startsWith(rootAbs + pathmod.sep)) continue;
+      const code = codeMap.get(file) || "";
+      if (code === "?") {
+        if (await exists(abs)) chunks.push(buildAddSnapshotPatch(file, await fsp.readFile(abs, "utf8")));
+        continue;
+      }
+      if (code === "!") {
+        const cat = runVcsCommand("hg", ["cat", "-r", ".", "--", file], rootAbs, 10000, 8 * 1024 * 1024);
+        if (!cat.ok || cat.error) {
+          return { ok: false, error: "REVIEW_SNAPSHOT_FAILED: hg cat failed for deleted file " + file + ": " + String(cat.stderr || cat.error || "").trim().slice(0, 300) };
+        }
+        chunks.push(buildDeleteSnapshotPatch(file, cat.stdout));
+        continue;
+      }
+      const d = runVcsCommand("hg", ["diff", "--git", "--unified", "3", "--", file], rootAbs, 15000, 16 * 1024 * 1024);
+      if (!d.ok || d.error) {
+        return { ok: false, error: "REVIEW_SNAPSHOT_FAILED: hg diff failed for " + file + ": " + String(d.stderr || d.error || "").trim().slice(0, 300) };
+      }
+      if (d.stdout.trim()) chunks.push(d.stdout.endsWith("\n") ? d.stdout : d.stdout + "\n");
+    }
+    const id = runVcsCommand("hg", ["log", "-r", ".", "-T", "{node}"], rootAbs, 5000);
+    return { ok: true, patch: chunks.join(""), head: id.ok ? id.stdout.trim() : "" };
+  }
+  return { ok: false, error: "UNSUPPORTED_VCS: diff review requires git or Mercurial (hg)." };
+}
+
+async function captureReviewSnapshot(root, state, facts) {
+  const built = await buildReviewPatch(root, facts.vcs, facts.files);
+  if (!built.ok) return built;
+  const dir = pathmod.join(root, ".opencode", "pipeline");
+  await fsp.mkdir(dir, { recursive: true });
+  const patchRel = ".opencode/pipeline/pipeline-review.patch";
+  const jsonRel = ".opencode/pipeline/pipeline-review.json";
+  await fsp.writeFile(pathmod.join(root, patchRel), built.patch || "", "utf8");
+  const meta = {
+    schema: 1,
+    vcs: facts.vcs,
+    branch: facts.branch || "",
+    head: built.head || "",
+    files: facts.files,
+    message: facts.message || "",
+    patch: patchRel,
+    fixRounds: Number(state.diffReviewFixRounds || 0) || 0
+  };
+  await fsp.writeFile(pathmod.join(root, jsonRel), JSON.stringify(meta, null, 2) + "\n", "utf8");
+  return { ok: true, vcs: facts.vcs, branch: facts.branch, files: facts.files, message: facts.message, patchRel, jsonRel, patchBytes: Buffer.byteLength(built.patch || "") };
+}
+
+async function ensureDiffReviewSnapshot(root, state) {
+  const patchRelConst = ".opencode/pipeline/pipeline-review.patch";
+  const jsonRelConst = ".opencode/pipeline/pipeline-review.json";
+  if (state.diffReviewSnapshotReady && state.diffReviewPatchPath === patchRelConst && await exists(pathmod.join(root, patchRelConst))) {
+    return {
+      ok: true,
+      vcs: state.diffReviewVcs || (state.initPreflight || {}).vcs || "",
+      branch: (state.initPreflight || {}).branch || state.selectedBranch || "current",
+      files: Array.isArray(state.commitGateFiles) ? state.commitGateFiles : [],
+      message: state.commitGateMessage || "",
+      patchRel: patchRelConst,
+      jsonRel: jsonRelConst
+    };
+  }
+  const pf = state.initPreflight || {};
+  let vcs = String(pf.vcs || "");
+  if (vcs !== "git" && vcs !== "hg") {
+    const detected = await detectVcsRoot(root);
+    vcs = detected.vcs;
+  }
+  if (vcs !== "git" && vcs !== "hg") return { ok: false, error: "UNSUPPORTED_VCS: diff review requires git or Mercurial (hg)." };
+  const facts = await collectCommitGateFacts(root, state, vcs);
+  if (!facts.ok) return { ok: false, error: facts.error };
+  state.commitGateFiles = facts.files;
+  state.commitGateMessage = facts.message;
+  state.commitGateError = "";
+  const snap = await captureReviewSnapshot(root, state, facts);
+  if (!snap.ok) return snap;
+  state.diffReviewPatchPath = snap.patchRel;
+  state.diffReviewJsonPath = snap.jsonRel;
+  state.diffReviewVcs = snap.vcs;
+  state.diffReviewSnapshotReady = true;
+  return snap;
+}
+
+function buildDiffReviewHintMessage(snap, state) {
+  const vcs = snap.vcs || "git";
+  const files = Array.isArray(snap.files) ? snap.files : [];
+  const lines = [];
+  lines.push("## Diff review before commit approval");
+  if (Number(state.diffReviewFixRounds || 0) > 0) {
+    lines.push("Diff-review round " + Number(state.diffReviewFixRounds) + ": your comments were sent to the implementer and the reviewer re-approved the updated changes. No commit has been made yet.");
+  } else {
+    lines.push("Reviewer approved the implementation. No commit has been made yet.");
+  }
+  lines.push("Proposed commit files: " + (files.length ? files.join(", ") : "(none)"));
+  lines.push("Commit message: " + (snap.message || state.commitGateMessage || ""));
+  lines.push("Snapshot: `" + (snap.patchRel || ".opencode/pipeline/pipeline-review.patch") + "` (full patch) and `" + (snap.jsonRel || ".opencode/pipeline/pipeline-review.json") + "` (metadata).");
+  lines.push("");
+  lines.push("**Desktop:** open the built-in Review panel (Review and files / Toggle review) — nothing opens automatically. Use the default uncommitted/working diff view, add comments on diff lines, then press Send. I will ask whether to send them to the implementer for fixes.");
+  if (vcs === "hg") {
+    lines.push("**TUI:** run `/diff` and select **Uncommitted** (on Mercurial, Branch/All and Last turn are unavailable or empty), or read the snapshot patch file. You can also type fix notes with `file:line` references.");
+    lines.push("Mercurial note: use the working/uncommitted view for the diff; Branch and Last turn do not work reliably for Mercurial.");
+  } else {
+    lines.push("**TUI:** run `/diff` (Uncommitted is the safest source; other sources and the snapshot patch file also work). You can also type fix notes with `file:line` references.");
+  }
+  lines.push("");
+  lines.push("When done, submit your line comments (or a plain fix request), or reply `Proceed to Commit Gate` to get the commit approval form. Nothing is committed without explicit approval.");
+  return lines.join("\n");
 }
 
 function slugifyGoal(prompt) {
@@ -341,7 +874,7 @@ async function buildInitPreflight(root, prompt) {
   } else if (detected.vcs === "hg") {
     const br = runVcsCommand("hg", ["branch"], root);
     out.branch = br.ok ? br.stdout.trim() : null;
-    const st = runVcsCommand("hg", ["status", "-mard"], root);
+    const st = runVcsCommand("hg", ["status", "-mardu"], root);
     const lines = st.ok ? st.stdout.split(/\r?\n/).filter(Boolean) : [];
     out.tree = st.ok ? (lines.length ? "dirty" : "clean") : "unknown";
     out.treeStatus = lines.slice(0, 12);
@@ -363,17 +896,24 @@ async function buildInitPreflight(root, prompt) {
     } : null;
     const tracked = runVcsCommand("hg", ["files", "--", ...INIT_REQUIRED_FILES, ".hgignore"], root);
     out.trackedStable = tracked.ok ? tracked.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
-    const stableStatus = runVcsCommand("hg", ["status", "-mard", "--", ...INIT_REQUIRED_FILES, ".hgignore"], root);
+    const stableStatus = runVcsCommand("hg", ["status", "-mardu", "--", ...INIT_REQUIRED_FILES, ".hgignore"], root);
     out.stableStatus = stableStatus.ok ? stableStatus.stdout.split(/\r?\n/).filter(Boolean).slice(0, 20) : [];
   }
   out.suggestedBranch = suggested;
   return out;
 }
 
+function cleanGoalText(value) {
+  let s = String(value || "").trim();
+  s = s.replace(/\bMode:\s*[A-Z_]+[\s\S]*$/i, "").replace(/\bFollow your stage prompt[\s\S]*$/i, "").trim();
+  if (!s || /^\.{1,2}$/.test(s)) return "";
+  return s;
+}
+
 function extractGoalText(prompt) {
   const m = /(?:^|\n)\s*Goal:\s*([^\n]+)/i.exec(String(prompt || ""));
   if (!m) return "";
-  return m[1].replace(/\bMode:\s*[A-Z_]+[\s\S]*$/i, "").replace(/\bFollow your stage prompt[\s\S]*$/i, "").trim();
+  return cleanGoalText(m[1]);
 }
 
 function policyHintsFromPrompt(prompt) {
@@ -509,8 +1049,7 @@ async function ensureTimingSummary(root, state) {
   return writeTimingSummaryFile(root, timings, state);
 }
 
-function appendFinalTimingToResult(event, timing) {
-  const block = "FINAL_TIMING_TABLE_REQUIRED (controller-injected; your next final assistant message MUST include this exact timing table verbatim and never omit it):\n\n" + String(timing.markdownTrimmed || timing.markdown || "").trim() + "\n";
+function appendBlockToResult(event, block) {
   const r = event.result;
   if (typeof r === "string") {
     event.result = (r.trim() ? r.replace(/\s+$/, "") + "\n\n" : "") + block;
@@ -536,6 +1075,11 @@ function appendFinalTimingToResult(event, timing) {
     touched = true;
   }
   if (!touched) r.output = block;
+}
+
+function appendFinalTimingToResult(event, timing) {
+  const block = "FINAL_TIMING_TABLE_REQUIRED (controller-injected; your next final assistant message MUST include this exact timing table verbatim and never omit it):\n\n" + String(timing.markdownTrimmed || timing.markdown || "").trim() + "\n";
+  appendBlockToResult(event, block);
 }
 
 function chooseArchitectureRef(prompt) {
@@ -630,6 +1174,24 @@ function buildSummaryResult(stage, absArtifact, artifact, duration, elapsedSecon
   return "STAGE: " + stage + " | elapsedSeconds=" + elapsedSeconds + " | duration=" + duration + "\nSUMMARY_FILE: " + summaryRel + "\nTIMING_SUMMARY_FILE: .opencode/pipeline/pipeline-timing-summary.md\n" + directive + "\n\n" + summary;
 }
 
+async function prepareInitFastInput(root, baseAbs, prompt, preflight, fastMode, state) {
+  const engineSrc = await fsp.readFile(fileURLToPath(new URL("../lib/init-engine.js", import.meta.url)), "utf8");
+  const reportRel = ".opencode/pipeline/init-fast-report.md";
+  await removeIfExists(pathmod.join(baseAbs, "init-fast-report.md"));
+  await fsp.writeFile(pathmod.join(baseAbs, "init-engine.mjs"), engineSrc, "utf8");
+  const engineInput = {
+    mode: fastMode,
+    projectRoot: root,
+    preflight,
+    prompt,
+    goal: stateGoalText(state),
+    answers: (state && state.initAnswers) || [],
+    reportPath: reportRel
+  };
+  await fsp.writeFile(pathmod.join(baseAbs, "init-engine-input.json"), JSON.stringify(engineInput, null, 2), "utf8");
+  return engineInput;
+}
+
 async function runStage(ctx, input, context, state) {
   const stage = input.stage;
   const prompt = input.prompt;
@@ -644,7 +1206,12 @@ async function runStage(ctx, input, context, state) {
   try { await fsp.mkdir(baseAbs, { recursive: true }); } catch (e) {}
 
   if (resetTimings) {
+    const keptGoal = state ? { goal: state.goal || "", initGoal: state.initGoal || "" } : null;
     if (state) Object.assign(state, defaultTaskState());
+    if (state && keptGoal) {
+      state.goal = cleanGoalText(keptGoal.goal) || keptGoal.goal;
+      state.initGoal = cleanGoalText(keptGoal.initGoal) || (cleanGoalText(keptGoal.goal) ? cleanGoalText(keptGoal.goal) : "");
+    }
     for (const name of STAGES) {
       await removeIfExists(pathmod.join(baseAbs, "pipeline-" + name + ".md"));
       await removeIfExists(pathmod.join(baseAbs, "pipeline-" + name + "-summary.md"));
@@ -660,7 +1227,40 @@ async function runStage(ctx, input, context, state) {
   let child = null;
   let text = "";
   let fastMode = "";
+  let directInitUsed = false;
   try {
+    let initPreflight = null;
+    if (stage === "init") {
+      try {
+        initPreflight = await buildInitPreflight(root, prompt);
+      } catch (e) {
+        warnings.push("INIT_PREFLIGHT_FAILED: " + String((e && e.message) || e));
+      }
+      if (initPreflight && state) state.initPreflight = initPreflight;
+      fastMode = initPreflight ? selectFastInitMode(stage, prompt, initPreflight, state) : "";
+      if (fastMode) {
+        try {
+          const engineInput = await prepareInitFastInput(root, baseAbs, prompt, initPreflight, fastMode, state);
+          if (input.directInit) {
+            try {
+              const res = fastMode === "assess" ? await runAssess(root, engineInput) : await runApply(root, engineInput);
+              text = String((res && res.report) || "");
+              if (text && !text.endsWith("\n")) text += "\n";
+              await fsp.writeFile(pathmod.join(baseAbs, "init-fast-report.md"), text, "utf8");
+              directInitUsed = true;
+            } catch (e) {
+              warnings.push("INIT_FAST_DIRECT_FAILED: " + String((e && e.message) || e));
+            }
+          }
+        } catch (e) {
+          warnings.push("INIT_FAST_SETUP_FAILED: " + String((e && e.message) || e));
+          fastMode = "";
+        }
+      }
+    }
+    if (directInitUsed) {
+      // Deterministic init engine executed in-process; no child model session was created.
+    } else {
     child = await ctx.session.create({
       agent: stage,
       title: "pipeline-" + stage,
@@ -678,43 +1278,13 @@ async function runStage(ctx, input, context, state) {
     }
     let childPrompt = prompt;
     if (stage === "init") {
-      let preflight = null;
-      try {
-        preflight = await buildInitPreflight(root, prompt);
-      } catch (e) {
-        warnings.push("INIT_PREFLIGHT_FAILED: " + String((e && e.message) || e));
-      }
-      if (preflight && state) state.initPreflight = preflight;
-      fastMode = preflight ? selectFastInitMode(stage, prompt, preflight, state) : "";
       if (fastMode) {
-        try {
-          const engineSrc = await fsp.readFile(fileURLToPath(new URL("../lib/init-engine.js", import.meta.url)), "utf8");
-          const engineRel = ".opencode/pipeline/init-engine.mjs";
-          const inputRel = ".opencode/pipeline/init-engine-input.json";
-          const reportRel = ".opencode/pipeline/init-fast-report.md";
-          await removeIfExists(pathmod.join(baseAbs, "init-fast-report.md"));
-          await fsp.writeFile(pathmod.join(baseAbs, "init-engine.mjs"), engineSrc, "utf8");
-          const engineInput = {
-            mode: fastMode,
-            projectRoot: root,
-            preflight,
-            prompt,
-            goal: (state && state.initGoal) || "",
-            answers: (state && state.initAnswers) || [],
-            reportPath: reportRel
-          };
-          await fsp.writeFile(pathmod.join(baseAbs, "init-engine-input.json"), JSON.stringify(engineInput, null, 2), "utf8");
-          childPrompt = "DETERMINISTIC INIT FAST PATH (" + fastMode + "). Do not read skills, do not write project files, do not ask questions. Run exactly one shell command inside execute:\nconst r = await tools.shell({ command: \"node .opencode/pipeline/init-engine.mjs\" });\nconsole.log(r.output);\nThen return the script stdout VERBATIM as your final assistant message (it already contains the complete INIT report including STAGE SUMMARY and WORK LOG); add no extra commentary. If the command fails, return INIT_STATUS: BLOCKED with the exact error.";
-        } catch (e) {
-          warnings.push("INIT_FAST_SETUP_FAILED: " + String((e && e.message) || e));
-          fastMode = "";
-        }
-      }
-      if (!fastMode && preflight) {
-        childPrompt = prompt + "\n\nINIT_PREFLIGHT (controller-computed read-only; trust these facts and do not re-run these checks):\n" + JSON.stringify(preflight);
+        childPrompt = "DETERMINISTIC INIT FAST PATH (" + fastMode + "). Do not read skills, do not write project files, do not ask questions. Run exactly one shell command inside execute:\nconst r = await tools.shell({ command: \"node .opencode/pipeline/init-engine.mjs\" });\nconsole.log(r.output);\nThen return the script stdout VERBATIM as your final assistant message (it already contains the complete INIT report including STAGE SUMMARY and WORK LOG); add no extra commentary. If the command fails, return INIT_STATUS: BLOCKED with the exact error.";
+      } else if (initPreflight) {
+        childPrompt = prompt + "\n\nINIT_PREFLIGHT (controller-computed read-only; trust these facts and do not re-run these checks):\n" + JSON.stringify(initPreflight);
         if (/APPLY_ANSWERS/i.test(prompt)) {
           try {
-            const brief = await buildInitApplyBrief(root, prompt, preflight);
+            const brief = await buildInitApplyBrief(root, prompt, initPreflight);
             const briefRel = ".opencode/pipeline/pipeline-init-apply-brief.md";
             await fsp.writeFile(pathmod.join(baseAbs, "pipeline-init-apply-brief.md"), brief, "utf8");
             childPrompt += "\n\nINIT_APPLY_BRIEF: " + briefRel + " (read ONCE at stage start: const brief = (await tools.read({ path: \"" + briefRel + "\" })).content; trust it; do not read SKILL.md or reference files again)";
@@ -727,7 +1297,7 @@ async function runStage(ctx, input, context, state) {
     if (stage === "researcher") {
       try {
         const ctxDocs = await readStageContext(root);
-        const goal = extractGoalText(prompt) || (state && state.initGoal) || "";
+        const goal = extractGoalText(prompt) || stateGoalText(state);
         const exploreRel = ".opencode/skills/aif-explore/SKILL.md";
         const skillPath = (await exists(pathmod.join(root, exploreRel))) ? exploreRel : "";
         const brief = buildResearcherBrief({ goal, contextFiles: ctxDocs.contextFiles, skillPath, policyHints: policyHintsFromPrompt(prompt) });
@@ -742,7 +1312,7 @@ async function runStage(ctx, input, context, state) {
         const ctxDocs = await readStageContext(root);
         const researchText = await readIfExists(pathmod.join(root, ".ai-factory/RESEARCH.md"));
         const researchMetadata = extractResearchActive(researchText);
-        const goal = extractGoalText(prompt) || (state && state.initGoal) || "";
+        const goal = extractGoalText(prompt) || stateGoalText(state);
         const brief = buildPlannerBrief({ goal, contextFiles: ctxDocs.contextFiles, configYaml: ctxDocs.configYaml, researchText, researchMetadata, policyHints: policyHintsFromPrompt(prompt) });
         const briefRel = ".opencode/pipeline/pipeline-planner-brief.md";
         await fsp.writeFile(pathmod.join(baseAbs, "pipeline-planner-brief.md"), brief, "utf8");
@@ -768,9 +1338,18 @@ async function runStage(ctx, input, context, state) {
         if (stage === "reviewer") {
           const pf = await buildInitPreflight(root, prompt);
           let statusOut = "";
+          let vcsStatusError = "";
           let branch = pf.branch || null;
-          if (pf.vcs === "git") statusOut = runVcsCommand("git", ["status", "--short"], root).stdout || "";
-          else if (pf.vcs === "hg") statusOut = runVcsCommand("hg", ["status", "-mard"], root).stdout || "";
+          if (pf.vcs === "git" || pf.vcs === "hg") {
+            const statusRes = pf.vcs === "git"
+              ? runVcsCommand("git", ["status", "--short"], root)
+              : runVcsCommand("hg", ["status", "-mardu"], root);
+            if (statusRes.ok) {
+              statusOut = statusRes.stdout || "";
+            } else {
+              vcsStatusError = String(statusRes.stderr || statusRes.stdout || "status command failed").trim().slice(0, 600);
+            }
+          }
           const statusLines = statusOut.split(/\r?\n/).filter(Boolean);
           const changedFiles = parseChangedPaths(statusOut);
           const planFiles = extractPlanFileList(planText);
@@ -780,9 +1359,11 @@ async function runStage(ctx, input, context, state) {
             planFiles,
             ignore: { ignoreFileExists: pf.ignoreFileExists, stableIgnored: pf.stableIgnored || [], workingIgnored: pf.workingIgnored || null, ok: (pf.vcs !== "git" || (Boolean(pf.workingIgnored && pf.workingIgnored[".opencode/"] && pf.workingIgnored[".ai-factory/PLAN.md"] && pf.workingIgnored[".ai-factory/RESEARCH.md"]) && (pf.stableIgnored || []).length === 0)) },
             verifyScript: verifyRel,
-            branch
+            branch,
+            vcsStatusError
           });
           childPrompt += "\n\nREVIEW_FACTS (controller-computed; trust facts, verify plan/acceptance semantically):\n" + JSON.stringify(facts);
+          if (vcsStatusError) childPrompt += "\n\nVCS_STATUS_ERROR: " + vcsStatusError + " — the repository VCS cannot read the working tree (most likely invalid ignore-file syntax; Mercurial .hgignore defaults to regex and rejects bare globs like *.o/*.a unless syntax: glob is declared). Report this as a Critical repository error, require fixing the ignore patterns, and return STATUS: CHANGES_REQUIRED; do NOT approve.";
           if (pf.vcs === "git" && !(Boolean(pf.workingIgnored && pf.workingIgnored[".opencode/"] && pf.workingIgnored[".ai-factory/PLAN.md"] && pf.workingIgnored[".ai-factory/RESEARCH.md"]) && (pf.stableIgnored || []).length === 0)) childPrompt += "\n\nIGNORE_HYGIENE_VIOLATION: required init ignore rules are missing/broken (stable context files must stay unignored; .opencode/, .ai-factory/PLAN.md and .ai-factory/RESEARCH.md must be ignored). Report this as Critical/Additional Work Needed and require fixing .gitignore while preserving build/ ignore.";
           if (verifyRel) childPrompt += "\n\nVERIFY_SCRIPT: " + verifyRel + " (run once: const r = await tools.shell({ command: \"node " + verifyRel + "\" }); use its JSON output/report as deterministic verification evidence; still perform semantic contract review)";
         } else {
@@ -804,6 +1385,7 @@ async function runStage(ctx, input, context, state) {
       const fastReport = await readIfExists(pathmod.join(baseAbs, "init-fast-report.md"));
       if (fastReport && fastReport.trim()) text = fastReport;
       else warnings.push("INIT_FAST_REPORT_MISSING: falling back to init agent final message");
+    }
     }
   } catch (e) {
     warnings.push("STAGE_RUN_FAILED: " + String((e && e.message) || e));
@@ -909,7 +1491,7 @@ async function runStage(ctx, input, context, state) {
   return { result, summaryBody: parts.summaryBody, workLogBody, warnings, elapsedSeconds, duration, hasSummary: parts.hasSummary, researchMetadata, researchClarification, summaryPath: summaryRel, summaryAbs, summaryMarkdown, timingSummaryPath: ".opencode/pipeline/pipeline-timing-summary.md", childId };
 }
 
-function recordStageResult(state, stage, input, result) {
+async function recordStageResult(state, stage, input, result, root = "") {
   const status = summaryStatus(result.summaryBody).toUpperCase();
   if (stage === "init") {
     state.initSeen = true;
@@ -943,7 +1525,12 @@ function recordStageResult(state, stage, input, result) {
         state.initContradictionAsked = false;
       }
     }
-    if (status.includes("NEEDS_INPUT") || status.includes("READY")) state.initPreferencesPending = true;
+    if (status.includes("NEEDS_INPUT")) {
+      state.initPreferencesPending = true;
+    } else if (status.includes("READY")) {
+      const preferencesResolved = isApply || state.initApplyDone || Boolean(state.initPreferencesAsked && !state.initNeedsApply);
+      state.initPreferencesPending = !preferencesResolved;
+    }
   } else if (stage === "researcher") {
     state.researchCompleted = true;
     const clar = result.researchClarification || extractResearchClarification(result.summaryBody || "", "");
@@ -960,10 +1547,39 @@ function recordStageResult(state, stage, input, result) {
   } else if (stage === "planner") {
     state.planReady = status.includes("PLAN_READY");
   } else if (stage === "implementer") {
+    const implBody = String(result.summaryBody || "");
+    if (/\bIMPLEMENTER_STATUS:\s*STALLED\b/i.test(implBody) || /\bSTALLED\b/i.test(implBody)) {
+      state.pipelineStopped = true;
+      state.stopReason = "Implementer reported STALLED; see implementer Stall Handoff.";
+    }
     state.implementCompleted = true;
-    if (state.reviewFixPending || state.reviewApproved) {
+    state.diffReviewSnapshotReady = false;
+    const recFixPass = Boolean(state.reviewFixPending && state.reviewFixSource === "recommendations");
+    if (recFixPass) {
+      const before = String(state.reviewRecommendationSnapshot || "");
+      const recs = String(state.reviewFixText || state.reviewRecommendations || "").trim();
+      const after = root ? await captureRepoSnapshot(root) : "";
+      const unchanged = Boolean(before && after && before === after);
+      state.reviewFixPending = false;
+      state.reviewFixSource = "";
+      state.reviewRecommendationSnapshot = "";
+      state.reviewFixAsked = false;
+      if (unchanged) {
+        // Implementer made no repository changes (e.g. optional/environment-only recommendation):
+        // treat it as not applicable, keep the APPROVED verdict, and skip redundant re-review.
+        state.reviewApproved = true;
+        state.reviewRereviewPending = false;
+        state.reviewCompleted = true;
+        state.reviewRecommendationNote = "Implementer made no repository changes; recommendation treated as not applicable: " + recs.slice(0, 600);
+      } else {
+        state.reviewApproved = false;
+        state.reviewRereviewPending = true;
+        state.reviewRecommendationNote = "";
+      }
+    } else if (state.reviewFixPending || state.reviewApproved) {
       state.reviewFixPending = false;
       state.reviewApproved = false;
+      state.reviewFixSource = "";
       state.reviewRereviewPending = true;
     }
   } else if (stage === "reviewer") {
@@ -975,10 +1591,62 @@ function recordStageResult(state, stage, input, result) {
       state.reviewApproved = false;
       state.reviewFixPending = true;
       state.reviewRereviewPending = false;
+      state.reviewFixAsked = false;
+      state.reviewFixDeclined = false;
+      state.reviewFixText = body;
+      state.reviewFixSource = "changes";
+      state.reviewRecommendationSnapshot = "";
+      state.reviewRecommendationsPending = false;
+      state.reviewRecommendationsAsked = false;
+      state.reviewRecommendations = "";
+      state.reviewRecommendationNote = "";
+      state.pipelineStopped = false;
     } else if (verdict === "APPROVED") {
       state.reviewApproved = true;
       state.reviewFixPending = false;
       state.reviewRereviewPending = false;
+      state.reviewFixAsked = false;
+      state.reviewFixDeclined = false;
+      state.reviewFixSource = "";
+      state.reviewRecommendationSnapshot = "";
+      state.commitGateAsked = false;
+      state.commitApproved = false;
+      state.commitDeclined = false;
+      state.pipelineStopped = false;
+      if (state.diffReviewResumeAfterFix) {
+        state.diffReviewResumeAfterFix = false;
+        state.diffReviewPhase = true;
+        state.diffReviewSnapshotReady = false;
+        clearDiffReviewPromptState(state);
+      }
+      const recs = extractReviewerRecommendations(body);
+      const rounds = Number(state.reviewRecommendationRounds || 0);
+      const history = Array.isArray(state.reviewRecommendationHistory) ? state.reviewRecommendationHistory : [];
+      const normRecs = normalizeRecommendationText(recs);
+      const repeated = Boolean(normRecs && history.includes(normRecs));
+      if (recs && rounds < 1 && !repeated) {
+        state.reviewRecommendationsPending = true;
+        state.reviewRecommendationsAsked = false;
+        state.reviewRecommendations = recs;
+        state.reviewRecommendationNote = "";
+      } else {
+        state.reviewRecommendationsPending = false;
+        state.reviewRecommendationsAsked = false;
+        state.reviewRecommendations = "";
+        state.reviewRecommendationNote = recs
+          ? "Not re-sent to implementer (recommendation round already used or repeated): " + recs.slice(0, 600)
+          : "";
+      }
+    } else {
+      state.reviewApproved = false;
+      state.reviewFixPending = false;
+      state.reviewRereviewPending = false;
+      state.reviewFixSource = "";
+      state.reviewRecommendationsPending = false;
+      state.reviewRecommendationsAsked = false;
+      state.reviewRecommendations = "";
+      state.reviewRecommendationNote = "";
+      state.reviewRecommendationSnapshot = "";
     }
   }
 }
@@ -1054,6 +1722,20 @@ function isResearchQuestion(questions) {
 function isCommitGateQuestion(questions) {
   const s = questionSummary(questions);
   return /commit gate|approve.*commit|commit.*approve|approve the commit/i.test(s);
+}
+
+function isReviewerRecommendationsQuestion(questions) {
+  return /reviewer recommendations/i.test(questionSummary(questions));
+}
+
+function isReviewFixesQuestion(questions) {
+  const s = questionSummary(questions);
+  return /review fixes/i.test(s) || /send these reviewer fixes/i.test(s);
+}
+
+function isDiffCommentsQuestion(questions) {
+  const s = questionSummary(questions);
+  return /diff[- ]review comments/i.test(s) || /send these diff(?:-review)? comments/i.test(s);
 }
 
 function missingSetupQuestionParts(questions) {
@@ -1151,6 +1833,17 @@ function detectFastArchitectureToken(text) {
   return "";
 }
 
+async function detectExistingArchitectureToken(root) {
+  try {
+    const arch = await readIfExists(pathmod.join(root, ".ai-factory", "ARCHITECTURE.md"));
+    if (!arch) return "";
+    const m = /Layered Architecture|Structured Modules|Explicit Architecture|Microservices/i.exec(arch);
+    return m ? detectFastArchitectureToken(m[0]) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
 function selectFastInitMode(stage, prompt, preflight, state) {
   if (stage !== "init" || !preflight) return "";
   if (/ASSESS_ONLY/i.test(prompt)) return "assess";
@@ -1170,6 +1863,7 @@ function selectedResearchDecision(resultTextValue) {
 }
 
 function nextRequiredAction(state) {
+  if (state.pipelineStopped) return "";
   if (!state.initSeen) return "init";
   if (state.initNeedsApply && !state.initApplyDone) {
     if (state.initContradictionPending && !state.initContradictionAsked) return "Init contradiction resolution question";
@@ -1185,6 +1879,8 @@ function nextRequiredAction(state) {
   if (state.reviewFixPending) return "implementer fix";
   if (state.reviewRereviewPending) return "reviewer re-review";
   if (!state.reviewApproved) return "reviewer";
+  if (state.reviewRecommendationsPending && !state.reviewRecommendationsAsked) return "Reviewer recommendations question";
+  if (state.diffReviewPhase && !state.commitApproved && !state.commitDeclined && !state.commitDone) return "Diff review";
   return "";
 }
 
@@ -1193,6 +1889,268 @@ function extractStageCall(code) {
   return m ? m[1] : "";
 }
 
+function stateGoalText(state) {
+  return cleanGoalText((state && (state.goal || state.initGoal)) || "");
+}
+
+function findInitAnswer(state, re) {
+  for (const a of [...((state && state.initAnswers) || [])].reverse()) {
+    const txt = String(a.header || "") + " " + String(a.question || "");
+    if (re.test(txt)) return String(a.answer || "");
+  }
+  return "";
+}
+
+function testsPolicyOf(state) {
+  const ans = findInitAnswer(state, /tests?\s*policy|write tests|should i write tests/i);
+  if (!ans) return "yes";
+  return /^\s*no\b|skip tests|no\s*—|tests:\s*no/i.test(ans) ? "no" : "yes";
+}
+
+function statePolicyLine(state) {
+  const tests = findInitAnswer(state, /tests?\s*policy|write tests|should i write tests/i) || "No";
+  const logging = findInitAnswer(state, /logging|log level/i) || "Standard";
+  const docs = findInitAnswer(state, /documentation/i) || "No";
+  const commit = findInitAnswer(state, /commit strategy/i) || "single commit at end";
+  const methodology = findInitAnswer(state, /methodology/i) || "Implementation-first";
+  return "tests: " + tests + "; logging: " + logging + "; docs: " + docs + "; commit: " + commit + "; methodology: " + methodology;
+}
+
+async function runPipelineStageInternal(ctx, context, sid, stateRoot, state, input) {
+  const stage = String(input?.stage || "");
+  if (!STAGES.includes(stage)) throw new Error("Unknown pipeline stage: " + stage);
+  if (!String(input?.prompt || "").trim()) throw new Error("STAGE_PROMPT_REQUIRED: Provide the non-empty dynamic stage prompt for " + stage + ".");
+  validateStagePreconditions(state, stage, input);
+  const promptText = String(input?.prompt || "");
+  if (stage === "init" && !state.initGoal) {
+    const gm = /(?:^|\n)\s*Goal:\s*([^\n]+)/i.exec(promptText);
+    const cleaned = gm ? cleanGoalText(gm[1]) : "";
+    if (cleaned) state.initGoal = cleaned;
+  }
+  const run = await runStage(ctx, { stage, prompt: promptText, resetTimings: Boolean(input?.resetTimings), directInit: Boolean(input?.directInit) }, context || {}, state);
+  await recordStageResult(state, stage, input, run, stateRoot);
+  if (stage === "planner" && run.summaryBody && /PLAN_READY:\s*PROCEED_TO_IMPLEMENT/i.test(run.summaryBody + "\n" + String(run.result || ""))) {
+    try {
+      const planPath = pathmod.join(stateRoot, ".ai-factory", "PLAN.md");
+      const planText = (await readIfExists(planPath)) || "";
+      const v = validatePlanText(planText, { testsPolicy: testsPolicyOf(state) });
+      if (!v.ok && Array.isArray(run.warnings)) run.warnings.push("PLAN_VALIDATION_WARNING: " + v.errors.join("; "));
+      if (!v.ok) run.result = String(run.result || "").replace(/\s+$/, "") + "\n\nPLAN_VALIDATION_WARNING: " + v.errors.join("; ") + "\n";
+    } catch (e) {}
+  }
+  if (!nextRequiredAction(state)) {
+    try {
+      const timing = await ensureTimingSummary(stateRoot, state);
+      const ev = { result: run.result };
+      appendFinalTimingToResult(ev, timing);
+      run.result = ev.result;
+      if (!state.finalTimingNoticePosted) {
+        const res = await postSyntheticFinalTimingNotice(ctx, sid, { markdown: timing.markdownTrimmed, summaryPath: timing.rel });
+        if (res && res.ok) state.finalTimingNoticePosted = true;
+      }
+    } catch (e) {}
+  }
+  try {
+    const pending = await writePendingQuestionSpec(stateRoot, state);
+    if (pending) run.result = String(run.result || "").replace(/\s+$/, "") + "\n\nQUESTION_SPEC_FILE: " + pending.rel + "\nQUESTION_SPEC_KIND: " + pending.spec.kind + "\n";
+  } catch (e) {}
+  await persistState(stateRoot, sid, state);
+  return { content: run.result, metadata: { stage, summaryPath: run.summaryPath, timingSummaryPath: run.timingSummaryPath, sessionID: run.childId || null, duration: run.duration, elapsedSeconds: run.elapsedSeconds } };
+}
+
+async function buildAdvancePrompt(state, root, stage) {
+  const goal = stateGoalText(state);
+  const policy = statePolicyLine(state);
+  const researchLine = (state.researchDecision === "skip" || !state.researchCompleted)
+    ? "Research: SKIPPED by user"
+    : "Research artifact: .ai-factory/RESEARCH.md (the chosen research clarification answer is binding)";
+  if (stage === "init") {
+    if (state.runningInitApply || state.initNeedsApply) {
+      const answers = (state.initAnswers || []).map((p) => String(p.header || p.question || "answer").trim() + ": " + String(p.answer || "").trim()).join("; ");
+      return "Goal: " + goal + ". Mode: APPLY_ANSWERS. User answers are provided: skip re-assessing the workspace and apply these answers via the deterministic init engine. Answers: " + answers;
+    }
+    return "Goal: " + goal + ". Mode: ASSESS_ONLY. Follow your stage prompt. Trust controller INIT_PREFLIGHT/fast-path facts; on an initialized project do not re-read stable context or skill templates; do not modify project files.";
+  }
+  if (stage === "researcher") {
+    return "Goal: " + goal + ". Follow your stage prompt. Inputs: inline RESEARCHER_BRIEF is authoritative (do not read AGENTS.md/config/other context files unless the brief is missing/insufficient); resolved preferences: " + policy + "; Init Clarification Gate answers are authoritative. Honor tests policy; write canonical .ai-factory/RESEARCH.md once; do not put STAGE SUMMARY/WORK LOG inside it; return Research artifact line + compact STAGE SUMMARY immediately before WORK LOG.";
+  }
+  if (stage === "planner") {
+    return "Goal: " + goal + ". Follow your stage prompt. Inputs: Effective Context Summary only (never VCS/branch data); ONE compact deduplicated answers list: " + policy + "; " + researchLine + ". Produce the plan contract in .ai-factory/PLAN.md (sections 1-5, required Verification Commands sh block, compact STAGE SUMMARY, exactly one WORK LOG, final PLAN_READY: PROCEED_TO_IMPLEMENT or PLAN_BLOCKED: <reason>); honor tests policy; edit only .ai-factory/PLAN.md.";
+  }
+  if (stage === "implementer") {
+    const plan = (await readIfExists(pathmod.join(root, ".ai-factory", "PLAN.md"))) || "(PLAN.md missing)";
+    const started = Math.floor(Date.now() / 1000);
+    let fixText = "";
+    if (state.reviewFixPending) {
+      const isRecPass = state.reviewFixSource === "recommendations";
+      const isDiffCommentsPass = state.reviewFixSource === "diff_comments";
+      const rev = isRecPass
+        ? (state.reviewFixText || state.reviewRecommendations || "")
+        : isDiffCommentsPass
+          ? (state.reviewFixText || "")
+          : ((await readIfExists(pathmod.join(root, ".opencode/pipeline/pipeline-reviewer.md"))) || state.reviewFixText || "");
+      if (isRecPass) {
+        fixText = "\n\nReviewer recommendations to evaluate (apply ONLY actionable in-scope repository changes within the approved plan contract; never modify host/toolchain/system config):\n" + rev.slice(0, 4000) + "\n\nFor EVERY item report explicitly in your Final Report: 'Fixed — <files + change>' or 'Not applicable — <reason>'. If no item requires a repository change, make NO file edits and report Not applicable; the controller will skip redundant reviewer re-review when the working tree is unchanged.";
+      } else if (isDiffCommentsPass) {
+        fixText = "\n\nUser diff-review comments (explicit user-requested fixes from the built-in diff review; address every actionable item within the approved plan contract):\n" + rev.slice(0, 12000) + "\n\nTreat each comment's file/line/side and quoted preview as the exact review context. In your Final Report explicitly list every comment item as 'Fixed — <files + change>' or 'Not applicable — <reason>'. Keep changes scoped to the comments and plan contract; verify build/run; never stage, commit, amend, push, reset, clean, or checkout.";
+      } else {
+        fixText = "\n\nReviewer fixes requested (address within the approved plan contract):\n" + rev.slice(0, 12000);
+      }
+    }
+    return "Goal: " + goal + ". Follow your stage prompt. stageStartedEpochSeconds=" + started + ". Inputs: resolved preferences: " + policy + "; " + researchLine + "; approved PLAN contract below. Follow the plan as a contract; honor tests policy; report deviations/improvements/blockers; dependency-acquisition/read-only git/hg commands are allowed but NEVER stage/commit/amend/push/reset/clean/checkout; verify with build + run check; final plain message with IMPLEMENTER_STATUS/PROGRESS + compact STAGE SUMMARY immediately before WORK LOG.\n\nAPPROVED PLAN:\n" + plan + fixText;
+  }
+  if (stage === "reviewer") {
+    const plan = (await readIfExists(pathmod.join(root, ".ai-factory", "PLAN.md"))) || "(PLAN.md missing)";
+    const impl = (await readIfExists(pathmod.join(root, ".opencode/pipeline/pipeline-implementer.md"))) || "";
+    const prev = state.reviewRereviewPending ? ((await readIfExists(pathmod.join(root, ".opencode/pipeline/pipeline-reviewer.md"))) || "") : "";
+    return "Goal: " + goal + ". Follow your stage prompt. Inputs: resolved preferences: " + policy + "; " + researchLine + "; approved PLAN contract and IMPLEMENTER report below. Review contract/acceptance; justified in-scope improvements are Notes; flag unapproved changes; verify real checks (tests=no -> build + run check, do not flag missing tests); verify VCS ignore files by reading .gitignore/.hgignore only and using controller REVIEW_FACTS (never invoke any git/hg command); include explicit Reviewer Recommendations: None or concise list of ONLY actionable in-scope repository changes with file:line and exact fix (host/environment/toolchain/optional observations are Notes only, NEVER recommendations; on re-review do not repeat recommendations implementer reported not applicable or out of repo scope); end with compact STAGE SUMMARY immediately before WORK LOG as section 7.\n\nAPPROVED PLAN:\n" + plan + "\n\nIMPLEMENTER REPORT:\n" + impl.slice(0, 16000) + (prev ? "\n\nPREVIOUS REVIEWER REPORT (re-review; keep environment/toolchain issues as Notes, not recommendations):\n" + prev.slice(0, 16000) : "");
+  }
+  return "Goal: " + goal + ". Follow your stage prompt.";
+}
+
+async function prepareBranchForState(root, state) {
+  const pf = state.initPreflight || {};
+  const vcs = pf.vcs || "none";
+  if (vcs !== "git" && vcs !== "hg") {
+    state.selectedBranch = "none";
+    return { ok: true, content: "BRANCH_SKIPPED: no VCS repository (none)." };
+  }
+  if (state.selectedBranch && state.selectedBranch !== "none") {
+    return { ok: true, content: "BRANCH_READY: " + state.selectedBranch };
+  }
+  const current = pf.branch || "";
+  const branchPair = [...(state.initAnswers || [])].reverse().find((p) => /branch/i.test(String(p.header || "") + " " + String(p.question || "")));
+  if (!branchPair) return { ok: false, errorCode: "BRANCH_CHOICE_REQUIRED", message: "No Branch answer recorded." };
+  const choice = parseBranchChoice(branchPair.answer || "", { current, suggested: pf.suggestedBranch || "" });
+  if (choice.mode === "need_name" || choice.mode === "invalid") {
+    return { ok: false, errorCode: "BRANCH_CHOICE_REQUIRED", message: choice.error || "Branch choice is invalid." };
+  }
+  if (choice.mode === "current") {
+    const cur = vcs === "git" ? runVcsCommand("git", ["branch", "--show-current"], root) : runVcsCommand("hg", ["branch"], root);
+    const actual = (cur.ok && cur.stdout.trim()) || current;
+    if (!actual) return { ok: false, errorCode: "BRANCH_CHOICE_REQUIRED", message: "Current branch could not be determined." };
+    state.selectedBranch = actual;
+    return { ok: true, content: "BRANCH_READY: " + actual + " (current branch)" };
+  }
+  const name = String(choice.name || pf.suggestedBranch || "").trim();
+  const valid = validateBranchName(vcs, name);
+  if (!valid.ok) return { ok: false, errorCode: "BRANCH_NAME_INVALID", message: valid.error + " (" + name + ")" };
+  if (vcs === "git") {
+    const chk = runVcsCommand("git", ["check-ref-format", "--branch", name], root);
+    if (!chk.ok) return { ok: false, errorCode: "BRANCH_NAME_INVALID", message: "git check-ref-format rejected branch " + name };
+    const exists = runVcsCommand("git", ["branch", "--list", name], root);
+    if (exists.ok && exists.stdout.trim()) return { ok: false, errorCode: "BRANCH_EXISTS", message: "Branch " + name + " already exists." };
+    const created = runVcsCommand("git", ["checkout", "-b", name], root);
+    if (!created.ok) return { ok: false, errorCode: "BRANCH_CREATE_FAILED", message: "git checkout -b " + name + ": " + (created.stderr || created.stdout || "failed").trim().slice(0, 300) };
+    const verify = runVcsCommand("git", ["branch", "--show-current"], root);
+    if (!verify.ok || verify.stdout.trim() !== name) return { ok: false, errorCode: "BRANCH_CREATE_FAILED", message: "branch verification failed for " + name };
+  } else {
+    const branches = runVcsCommand("hg", ["branches"], root);
+    const names = (branches.ok ? branches.stdout.split(/\r?\n/) : []).map((s) => s.trim().split(/\s+/)[0]).filter(Boolean);
+    if (names.includes(name)) return { ok: false, errorCode: "BRANCH_EXISTS", message: "Branch " + name + " already exists." };
+    const created = runVcsCommand("hg", ["branch", name], root);
+    if (!created.ok) return { ok: false, errorCode: "BRANCH_CREATE_FAILED", message: "hg branch " + name + ": " + (created.stderr || created.stdout || "failed").trim().slice(0, 300) };
+    const verify = runVcsCommand("hg", ["branch"], root);
+    if (!verify.ok || verify.stdout.trim() !== name) return { ok: false, errorCode: "BRANCH_CREATE_FAILED", message: "branch verification failed for " + name };
+  }
+  state.selectedBranch = name;
+  return { ok: true, content: "BRANCH_READY: " + name };
+}
+
+async function performApprovedCommit(root, sid, state, input = {}) {
+  if (state.commitDone) throw new Error("COMMIT_ALREADY_DONE: This pipeline task already committed; do not commit again.");
+  if (!state.commitApproved) throw new Error("COMMIT_APPROVAL_REQUIRED: Ask the Commit Gate question and receive explicit user approval before committing.");
+  const detected = await detectVcsRoot(root);
+  const vcs = detected.vcs === "git" || detected.vcs === "hg" ? detected.vcs : "none";
+  if (vcs === "none") throw new Error("UNSUPPORTED_VCS: neither git nor Mercurial (hg) repository detected.");
+  const st = vcs === "git" ? runVcsCommand("git", ["status", "--short"], root) : runVcsCommand("hg", ["status", "-mardu"], root);
+  if (!st.ok) {
+    const detail = String(st.stderr || st.stdout || "status command failed").trim().slice(0, 400);
+    throw new Error("VCS_STATUS_FAILED: " + vcs + " status failed before commit" + (vcs === "hg" ? " (check .hgignore regex syntax)" : "") + ": " + detail);
+  }
+  const currentFiles = computeCommitFiles(st.stdout, vcs);
+  const approvedFiles = Array.isArray(state.commitGateFiles) && state.commitGateFiles.length ? state.commitGateFiles.slice() : currentFiles;
+  const files = Array.from(new Set(approvedFiles.map(String).filter(Boolean)));
+  if (!files.length) throw new Error("COMMIT_NO_FILES: No changed files available to commit.");
+  const missing = files.filter((f) => !currentFiles.includes(f));
+  if (missing.length) throw new Error("COMMIT_FILES_CHANGED: approved files are no longer changed: " + missing.join(", ") + ". Re-run the Commit Gate question with the updated file list.");
+  const planText = (await readIfExists(pathmod.join(root, ".ai-factory", "PLAN.md"))) || "";
+  const approvedMessage = String(state.commitGateMessage || extractPlanCommitMessage(planText) || "").trim();
+  if (input && input.message && approvedMessage && String(input.message).trim() !== approvedMessage) {
+    throw new Error("COMMIT_MESSAGE_NOT_APPROVED: Commit message differs from the approved Commit Gate message. Ask the Commit Gate question again.");
+  }
+  const message = String((input && input.message) || approvedMessage || "").trim();
+  if (!message) throw new Error("COMMIT_MESSAGE_REQUIRED: No approved commit message available.");
+  const pf = state.initPreflight || {};
+  const br = vcs === "git" ? runVcsCommand("git", ["branch", "--show-current"], root) : runVcsCommand("hg", ["branch"], root);
+  const branch = (br.ok && br.stdout.trim()) || state.selectedBranch || pf.branch || "";
+  if (state.selectedBranch && state.selectedBranch !== "none" && branch && state.selectedBranch !== branch) {
+    throw new Error("BRANCH_MISMATCH: selected branch " + state.selectedBranch + " but current branch is " + branch);
+  }
+  let hash = "";
+  if (vcs === "git") {
+    const add = runVcsCommand("git", ["add", "--", ...files], root);
+    if (!add.ok) throw new Error("COMMIT_ADD_FAILED: git add: " + (add.stderr || add.stdout || "failed").trim().slice(0, 300));
+    const commit = runVcsCommand("git", ["commit", "-m", message], root);
+    if (!commit.ok) throw new Error("COMMIT_FAILED: git commit: " + (commit.stderr || commit.stdout || "failed").trim().slice(0, 400));
+    const rev = runVcsCommand("git", ["rev-parse", "--short", "HEAD"], root);
+    hash = rev.ok ? rev.stdout.trim() : "";
+  } else {
+    const unk = runVcsCommand("hg", ["status", "-u", "--", ...files], root);
+    const unknown = (unk.ok ? unk.stdout.split(/\r?\n/) : [])
+      .filter(Boolean)
+      .map((line) => line.slice(2).trim())
+      .filter((p) => p && files.includes(p));
+    if (unknown.length) {
+      const add = runVcsCommand("hg", ["add", "--", ...unknown], root);
+      if (!add.ok) throw new Error("COMMIT_ADD_FAILED: hg add: " + (add.stderr || add.stdout || "failed").trim().slice(0, 300));
+    }
+    const commit = runVcsCommand("hg", ["commit", "-m", message, "--", ...files], root);
+    if (!commit.ok) throw new Error("COMMIT_FAILED: hg commit: " + (commit.stderr || commit.stdout || "failed").trim().slice(0, 400));
+    const rev = runVcsCommand("hg", ["id", "-i"], root);
+    hash = rev.ok ? rev.stdout.trim() : "";
+  }
+  state.commitDone = true;
+  state.commitHash = hash;
+  state.commitBranch = branch;
+  await persistState(root, sid, state);
+  return {
+    content: "COMMITTED: " + hash + "\nBranch: " + branch + "\nFiles: " + files.join(", ") + "\nMessage: " + message,
+    metadata: { stage: "commit", hash, branch, files, message }
+  };
+}
+
+async function buildAdvanceFinalReport(root, state, opts = {}) {
+  const timing = await ensureTimingSummary(root, state);
+  const lines = [];
+  if (opts.status === "blocked") {
+    lines.push(opts.note || state.stopReason || "Pipeline stopped before completion.");
+  } else if (state.commitDone) {
+    lines.push("Pipeline complete. Committed `" + (state.commitHash || "") + "` on branch `" + (state.commitBranch || state.selectedBranch || "current") + "`.");
+  } else if (state.commitDeclined) {
+    lines.push("Pipeline finished; commit was declined by the user and changes remain uncommitted.");
+  } else if (((state.initPreflight || {}).vcs || "none") === "none") {
+    lines.push("Pipeline finished; no VCS repository exists, so no commit was made.");
+  } else {
+    lines.push("Pipeline finished without commit.");
+  }
+  if (state.reviewRecommendationNote && opts.status !== "blocked") {
+    lines.push("", "Reviewer note (not blocking, not re-sent to implementer): " + String(state.reviewRecommendationNote).slice(0, 700));
+  }
+  lines.push("", timing.markdownTrimmed, "", "Start a new session for the next task to avoid carrying this history.");
+  return lines.join("\n");
+}
+
+async function writeSpecFileAndBuildPayload(root, sid, state, spec, instruction) {
+  const rel = ".opencode/pipeline/pipeline-pending-question.json";
+  await fsp.mkdir(pathmod.join(root, ".opencode/pipeline"), { recursive: true });
+  await fsp.writeFile(pathmod.join(root, rel), JSON.stringify(spec, null, 2), "utf8");
+  await persistState(root, sid, state);
+  return {
+    content: JSON.stringify({ status: "question", kind: spec.kind, questions: spec.questions, specFile: rel, instruction: instruction || "Ask the user with these exact questions unchanged, then END YOUR TURN." }, null, 2),
+    metadata: { status: "question", kind: spec.kind }
+  };
+}
 const PipelineController = async (ctx) => {
   const disposers = [];
   try {
@@ -1213,33 +2171,270 @@ const PipelineController = async (ctx) => {
           },
           options: { codemode: true },
           execute: async (input, context) => {
-            const stage = String(input?.stage || "");
-            if (!STAGES.includes(stage)) throw new Error("Unknown pipeline stage: " + stage);
-            if (!String(input?.prompt || "").trim()) throw new Error("STAGE_PROMPT_REQUIRED: Provide the non-empty dynamic stage prompt for " + stage + ".");
             const sid = context?.sessionID;
-            const state = getState(sid);
-            validateStagePreconditions(state, stage, input);
-            const promptText = String(input?.prompt || "");
-            if (stage === "init" && !state.initGoal) {
-              const gm = /(?:^|\n)\s*Goal:\s*([^\n]+)/i.exec(promptText);
-              if (gm) state.initGoal = gm[1].replace(/\bMode:\s*[A-Z_]+[\s\S]*$/i, "").replace(/\bFollow your stage prompt[\s\S]*$/i, "").trim();
+            const stateRoot = await resolveProjectRoot(ctx, sid);
+            const state = await loadPersistedState(stateRoot, sid);
+            return await runPipelineStageInternal(ctx, context, sid, stateRoot, state, input);
+          }
+        });
+
+        editor.add({
+          name: "pipeline_advance",
+          description: "Deterministically advance the entire pipeline state machine: receives the initial goal, builds stage prompts internally, runs stages/branch/summary/timing, returns exact question specs when user input is required, enforces approval gates, commits only after Commit Gate approval, and returns finalReport when done. Call once per model turn.",
+          input: {
+            type: "object",
+            properties: {
+              goal: { type: "string", description: "Exact user task request; pass on the first call of a new task. Omit on later turns after a question was answered." }
+            },
+            additionalProperties: false
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const sid = context?.sessionID;
+            const root = await resolveProjectRoot(ctx, sid);
+            const state = await loadPersistedState(root, sid);
+            if (input && input.goal && (!state.initSeen || !String(state.goal || "").trim())) {
+              const cleanedGoal = cleanGoalText(input.goal);
+              if (cleanedGoal) {
+                state.goal = cleanedGoal;
+                state.initGoal = cleanedGoal;
+                await persistState(root, sid, state);
+              }
             }
-            const run = await runStage(ctx, { stage, prompt: promptText, resetTimings: Boolean(input?.resetTimings) }, context || {}, state);
-            recordStageResult(state, stage, input, run);
-            if (!nextRequiredAction(state)) {
-              try {
-                const root = await resolveProjectRoot(ctx, sid);
-                const timing = await ensureTimingSummary(root, state);
-                const ev = { result: run.result };
-                appendFinalTimingToResult(ev, timing);
-                run.result = ev.result;
-                if (!state.finalTimingNoticePosted) {
-                  const res = await postSyntheticFinalTimingNotice(ctx, sid, { markdown: timing.markdownTrimmed, summaryPath: timing.rel });
-                  if (res && res.ok) state.finalTimingNoticePosted = true;
+            if (!stateGoalText(state) && !state.initSeen) throw new Error("PIPELINE_GOAL_REQUIRED: Call tools.pipeline_advance({ goal: \"<user request>\" }) on the first turn.");
+            const payload = (obj) => ({ content: JSON.stringify(obj, null, 2), metadata: { status: obj.status, kind: obj.kind || null } });
+            for (let step = 0; step < 24; step++) {
+              if (state.pipelineStopped) {
+                const finalReport = await buildAdvanceFinalReport(root, state, { status: "blocked", note: state.stopReason || "Pipeline stopped." });
+                await persistState(root, sid, state);
+                return payload({ status: "blocked", message: state.stopReason || "Pipeline stopped.", finalReport });
+              }
+              const pf = state.initPreflight || {};
+              if (state.initSeen && state.initPreferencesAsked && !state.selectedBranch && !(state.initContradictionPending && !state.initContradictionAsked)) {
+                if (pf.vcs === "git" || pf.vcs === "hg") {
+                  const prep = await prepareBranchForState(root, state);
+                  if (!prep.ok) {
+                    if (["BRANCH_CHOICE_REQUIRED", "BRANCH_EXISTS", "BRANCH_NAME_INVALID"].includes(prep.errorCode)) {
+                      const spec = buildBranchRecoverySpec({ current: pf.branch || "", suggested: pf.suggestedBranch || "", error: prep.message || "" });
+                      return await writeSpecFileAndBuildPayload(root, sid, state, spec);
+                    }
+                    await persistState(root, sid, state);
+                    return payload({ status: "blocked", message: prep.message || prep.errorCode || "Branch preparation failed." });
+                  }
+                  await persistState(root, sid, state);
+                  continue;
                 }
-              } catch (e) {}
+                state.selectedBranch = "none";
+                await persistState(root, sid, state);
+                continue;
+              }
+              if (state.reviewApproved && state.diffReviewPhase && !state.reviewRecommendationsPending && !state.commitApproved && !state.commitDeclined && !state.commitDone) {
+                const cls = classifyDiffReviewPrompt(state);
+                if (cls.kind === "proceed") {
+                  state.diffReviewPhase = false;
+                  state.diffReviewResumeAfterFix = false;
+                  state.diffReviewSnapshotReady = false;
+                  state.commitGateAsked = false;
+                  state.commitApproved = false;
+                  state.commitDeclined = false;
+                  clearDiffReviewPromptState(state);
+                  await persistState(root, sid, state);
+                  continue;
+                }
+                if (cls.kind === "comments" || cls.kind === "note") {
+                  const spec = buildDiffCommentsSpec({ comments: cls.comments, note: cls.note });
+                  return await writeSpecFileAndBuildPayload(root, sid, state, spec, "Ask the user with these exact questions unchanged, then END YOUR TURN.");
+                }
+                const snap = await ensureDiffReviewSnapshot(root, state);
+                if (!snap.ok) {
+                  state.diffReviewPhase = false;
+                  state.commitGateAsked = false;
+                  state.commitGateError = snap.error || "VCS_STATUS_FAILED: could not prepare the diff review snapshot.";
+                  await persistState(root, sid, state);
+                  continue;
+                }
+                const message = buildDiffReviewHintMessage(snap, state);
+                await persistState(root, sid, state);
+                return payload({
+                  status: "review",
+                  kind: "diff_review",
+                  message,
+                  snapshotPath: snap.patchRel || ".opencode/pipeline/pipeline-review.patch",
+                  snapshotMetaPath: snap.jsonRel || ".opencode/pipeline/pipeline-review.json",
+                  instruction: "Output message verbatim as your final assistant message and END YOUR TURN; do not call question or commit."
+                });
+              }
+              const pending = await writePendingQuestionSpec(root, state);
+              if (pending) {
+                await persistState(root, sid, state);
+                return payload({
+                  status: "question",
+                  kind: pending.spec.kind,
+                  questions: pending.spec.questions,
+                  specFile: pending.rel,
+                  instruction: "Ask the user with these exact questions unchanged, then END YOUR TURN."
+                });
+              }
+              const next = nextRequiredAction(state);
+              if (!next) {
+                if (state.reviewApproved && state.commitApproved && !state.commitDeclined && !state.commitDone) {
+                  try {
+                    const res = await performApprovedCommit(root, sid, state, {});
+                    const finalReport = await buildAdvanceFinalReport(root, state);
+                    await persistState(root, sid, state);
+                    return payload({ status: "done", finalReport, commit: res.metadata });
+                  } catch (e) {
+                    state.pipelineStopped = true;
+                    state.stopReason = "Commit failed: " + String((e && e.message) || e);
+                    await persistState(root, sid, state);
+                    return payload({ status: "error", message: state.stopReason });
+                  }
+                }
+                if (state.reviewApproved && !state.commitApproved && !state.commitDeclined && state.commitGateAsked && !state.commitDone) {
+                  await persistState(root, sid, state);
+                  return payload({ status: "blocked", message: "Commit Gate was not explicitly approved (message edit or unresolved answer); ask the user again or finish without commit." });
+                }
+                const gateVcs = (state.initPreflight || {}).vcs || "none";
+                if (state.reviewApproved && !state.commitApproved && !state.commitDeclined && !state.commitDone && (gateVcs === "git" || gateVcs === "hg")) {
+                  const gateError = String(state.commitGateError || "").trim() || "COMMIT_GATE_NOT_REACHED: Review approved but the Commit Gate question could not be generated.";
+                  state.pipelineStopped = true;
+                  state.stopReason = gateError;
+                  await persistState(root, sid, state);
+                  return payload({ status: "blocked", message: gateError, finalReport: await buildAdvanceFinalReport(root, state, { status: "blocked", note: gateError }) });
+                }
+                const finalReport = await buildAdvanceFinalReport(root, state);
+                await persistState(root, sid, state);
+                return payload({ status: "done", finalReport });
+              }
+              if (next === "init") {
+                const res = await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "init", prompt: await buildAdvancePrompt(state, root, "init"), resetTimings: true, directInit: true });
+                if (/\bINIT_STATUS:\s*BLOCKED\b/.test(String(res.content || ""))) {
+                  state.pipelineStopped = true;
+                  state.stopReason = "Init reported BLOCKED.";
+                }
+                continue;
+              }
+              if (next === "init APPLY_ANSWERS") {
+                const res = await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "init", prompt: await buildAdvancePrompt(state, root, "init"), resetTimings: false, directInit: true });
+                if (/\bINIT_STATUS:\s*BLOCKED\b/.test(String(res.content || ""))) {
+                  state.pipelineStopped = true;
+                  state.stopReason = "Init APPLY_ANSWERS reported BLOCKED.";
+                }
+                continue;
+              }
+              if (next === "researcher") {
+                const res = await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "researcher", prompt: await buildAdvancePrompt(state, root, "researcher"), resetTimings: false });
+                if (/\bRESEARCH_BLOCKED\b/.test(String(res.content || ""))) {
+                  state.pipelineStopped = true;
+                  state.stopReason = "Researcher reported RESEARCH_BLOCKED.";
+                }
+                continue;
+              }
+              if (next === "planner") {
+                await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "planner", prompt: await buildAdvancePrompt(state, root, "planner"), resetTimings: false });
+                if (!state.planReady) {
+                  state.pipelineStopped = true;
+                  state.stopReason = "Planner did not return PLAN_READY (PLAN_BLOCKED or invalid plan).";
+                }
+                continue;
+              }
+              if (next === "implementer" || next === "implementer fix") {
+                await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "implementer", prompt: await buildAdvancePrompt(state, root, "implementer"), resetTimings: false });
+                continue;
+              }
+              if (next === "reviewer" || next === "reviewer re-review") {
+                await runPipelineStageInternal(ctx, context, sid, root, state, { stage: "reviewer", prompt: await buildAdvancePrompt(state, root, "reviewer"), resetTimings: false });
+                if (!state.reviewApproved && !state.reviewFixPending && !state.reviewRecommendationsPending) {
+                  state.pipelineStopped = true;
+                  state.stopReason = "Reviewer did not return APPROVED or CHANGES_REQUIRED.";
+                }
+                continue;
+              }
+              await persistState(root, sid, state);
+              return payload({ status: "blocked", message: "Pipeline advance cannot satisfy next action: " + next });
             }
-            return { content: run.result, metadata: { stage, summaryPath: run.summaryPath, timingSummaryPath: run.timingSummaryPath, sessionID: run.childId || null, duration: run.duration, elapsedSeconds: run.elapsedSeconds } };
+            return payload({ status: "error", message: "PIPELINE_STEP_LIMIT: deterministic advance exceeded 24 internal transitions." });
+          }
+        });
+        editor.add({
+          name: "pipeline_branch",
+          description: "Prepare the selected branch deterministically for git/hg (validate, check existence, create, verify) using the recorded init Branch answer or an explicit name. Never commits and never pushes.",
+          input: {
+            type: "object",
+            properties: { name: { type: "string", description: "Optional explicit branch name; omit to use the recorded Branch question answer." } },
+            additionalProperties: false
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const sid = context?.sessionID;
+            const root = await resolveProjectRoot(ctx, sid);
+            const state = await loadPersistedState(root, sid);
+            const pf = state.initPreflight || {};
+            const vcs = pf.vcs || "none";
+            if (vcs !== "git" && vcs !== "hg") {
+              state.selectedBranch = "none";
+              await persistState(root, sid, state);
+              return { content: "BRANCH_SKIPPED: no VCS repository (none).", metadata: { stage: "branch", vcs } };
+            }
+            const current = pf.branch || "";
+            let choice;
+            if (input && input.name) {
+              const n = String(input.name).trim();
+              choice = n === current ? { mode: "current", name: current } : { mode: "create", name: n };
+            } else {
+              const branchPair = [...(state.initAnswers || [])].reverse().find((p) => /branch/i.test(String(p.header || "") + " " + String(p.question || "")));
+              if (!branchPair) throw new Error("BRANCH_CHOICE_REQUIRED: No Branch answer recorded. Ask the Branch question and wait for the answer before preparing the branch.");
+              choice = parseBranchChoice(branchPair.answer || "", { current, suggested: pf.suggestedBranch || "" });
+            }
+            if (choice.mode === "need_name" || choice.mode === "invalid") throw new Error("BRANCH_CHOICE_REQUIRED: " + (choice.error || "Ask the user to choose the current branch or a valid new branch name."));
+            if (choice.mode === "current") {
+              const cur = vcs === "git" ? runVcsCommand("git", ["branch", "--show-current"], root) : runVcsCommand("hg", ["branch"], root);
+              const actual = (cur.ok && cur.stdout.trim()) || current;
+              state.selectedBranch = actual;
+              await persistState(root, sid, state);
+              return { content: "BRANCH_READY: " + actual + " (current branch)", metadata: { stage: "branch", branch: actual } };
+            }
+            const name = String(choice.name || pf.suggestedBranch || "").trim();
+            const valid = validateBranchName(vcs, name);
+            if (!valid.ok) throw new Error("BRANCH_NAME_INVALID: " + valid.error + " (" + name + ")");
+            if (vcs === "git") {
+              const chk = runVcsCommand("git", ["check-ref-format", "--branch", name], root);
+              if (!chk.ok) throw new Error("BRANCH_NAME_INVALID: git check-ref-format rejected branch " + name);
+              const exists = runVcsCommand("git", ["branch", "--list", name], root);
+              if (exists.ok && exists.stdout.trim()) throw new Error("BRANCH_EXISTS: branch " + name + " already exists. Ask the user to use the current branch or provide another branch name.");
+              const created = runVcsCommand("git", ["checkout", "-b", name], root);
+              if (!created.ok) throw new Error("BRANCH_CREATE_FAILED: git checkout -b " + name + ": " + (created.stderr || created.stdout || "failed").trim().slice(0, 300));
+              const verify = runVcsCommand("git", ["branch", "--show-current"], root);
+              if (!verify.ok || verify.stdout.trim() !== name) throw new Error("BRANCH_VERIFY_FAILED: expected " + name + " but current branch is " + (verify.stdout || "").trim());
+            } else {
+              const branches = runVcsCommand("hg", ["branches"], root);
+              const names = (branches.ok ? branches.stdout.split(/\r?\n/) : []).map((s) => s.trim().split(/\s+/)[0]).filter(Boolean);
+              if (names.includes(name)) throw new Error("BRANCH_EXISTS: branch " + name + " already exists. Ask the user to use the current branch or provide another branch name.");
+              const created = runVcsCommand("hg", ["branch", name], root);
+              if (!created.ok) throw new Error("BRANCH_CREATE_FAILED: hg branch " + name + ": " + (created.stderr || created.stdout || "failed").trim().slice(0, 300));
+              const verify = runVcsCommand("hg", ["branch"], root);
+              if (!verify.ok || verify.stdout.trim() !== name) throw new Error("BRANCH_VERIFY_FAILED: expected " + name + " but current branch is " + (verify.stdout || "").trim());
+            }
+            state.selectedBranch = name;
+            await persistState(root, sid, state);
+            return { content: "BRANCH_READY: " + name, metadata: { stage: "branch", branch: name } };
+          }
+        });
+
+        editor.add({
+          name: "pipeline_commit",
+          description: "Deterministically stage and commit ONLY the files and message approved at the Commit Gate. Requires recorded explicit Commit Gate approval; never pushes, never amends, never stages extra files.",
+          input: {
+            type: "object",
+            properties: { message: { type: "string", description: "Optional approved commit message; must match the approved Commit Gate message if provided." } },
+            additionalProperties: false
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const sid = context?.sessionID;
+            const root = await resolveProjectRoot(ctx, sid);
+            const state = await loadPersistedState(root, sid);
+            return await performApprovedCommit(root, sid, state, input || {});
           }
         });
       });
@@ -1250,10 +2445,15 @@ const PipelineController = async (ctx) => {
       const beforeReg = await ctx.tool.hook("execute.before", async (event) => {
         try {
           if (!event || event.agent !== "pipeline" || !event.sessionID) return;
-          const state = getState(event.sessionID);
+          if (event.tool === "subagent" || event.tool === "task" || event.tool === "agent") {
+            throw new Error("USE_PIPELINE_STAGE_TOOL: Direct subagent calls are blocked. Use tools.pipeline_stage({ stage, prompt, resetTimings }) inside execute so the controller creates the stage session and enforces all gates.");
+          }
+          let beforeRoot = null;
+          try { beforeRoot = await resolveProjectRoot(ctx, event.sessionID); } catch (e) {}
+          const state = beforeRoot ? await loadPersistedState(beforeRoot, event.sessionID) : getState(event.sessionID);
           if (event.tool === "execute") {
             const code = String(event.input?.code || "");
-            const usesPipelineStage = /\btools\.pipeline_stage\s*\(/.test(code);
+            const usesPipelineStage = /\btools\.pipeline_(?:stage|advance)\s*\(/.test(code);
             if (usesPipelineStage) {
               const current = Number(event.input?.timeout || 0);
               if (!(current >= 3600000)) event.input = { ...(event.input || {}), timeout: 3600000 };
@@ -1277,8 +2477,9 @@ const PipelineController = async (ctx) => {
               }
             }
             const stageCall = extractStageCall(code);
+            const toolAllowed = /\btools\.pipeline_(?:branch|commit|advance)\s*\(/.test(code);
             const next = nextRequiredAction(state);
-            if (!stageCall && next && !/question$/i.test(next)) {
+            if (!stageCall && !toolAllowed && next && !/question$/i.test(next)) {
               const branchAllowed = /(?:git\s+(?:checkout\s+-b|branch\s+--list|check-ref-format|branch\s+--show-current|rev-parse)|hg\s+(?:branch|branches|root))/.test(code);
               const utilAllowed = /tools\.shell\s*\(\s*\{\s*command\s*:\s*["'`]pwd/.test(code);
               const readOnlyAllowed = /(?:\bBun\.file\s*\(|\btools\.read\s*\()/.test(code) && !/\b(?:tools\.write|tools\.edit|Bun\.write|tools\.shell|tools\.pipeline_stage|agent)\s*\(/.test(code);
@@ -1341,16 +2542,17 @@ const PipelineController = async (ctx) => {
       const afterReg = await ctx.tool.hook("execute.after", async (event) => {
         try {
           if (!event || event.agent !== "pipeline" || !event.sessionID || event.status !== "completed") return;
-          const state = getState(event.sessionID);
+          let afterRoot = null;
+          try { afterRoot = await resolveProjectRoot(ctx, event.sessionID); } catch (e) {}
+          const state = afterRoot ? await loadPersistedState(afterRoot, event.sessionID) : getState(event.sessionID);
           if (event.tool === "execute") {
             const code = String(event.input?.code || "");
             const timingRelated = /pipeline-timing-summary\.md|pipeline-timings\.json/.test(code);
-            const commitRelated = /\b(?:git|hg)\b[^\n;|&]*\bcommit\b/.test(code);
+            const commitRelated = /\b(?:git|hg)\b[^\n;|&]*\bcommit\b|\btools\.pipeline_commit\s*\(/.test(code);
             const allDone = !nextRequiredAction(state);
             if (timingRelated || commitRelated || allDone) {
               try {
-                const root = await resolveProjectRoot(ctx, event.sessionID);
-                const timing = await ensureTimingSummary(root, state);
+                const timing = await ensureTimingSummary(afterRoot || ".", state);
                 appendFinalTimingToResult(event, timing);
                 if (!state.finalTimingNoticePosted) {
                   const res = await postSyntheticFinalTimingNotice(ctx, event.sessionID, { markdown: timing.markdownTrimmed, summaryPath: timing.rel });
@@ -1358,6 +2560,7 @@ const PipelineController = async (ctx) => {
                 }
               } catch (e) {}
             }
+            if (afterRoot) await persistState(afterRoot, event.sessionID, state);
           }
           if (event.tool === "question") {
             const questions = event.input?.questions;
@@ -1372,12 +2575,17 @@ const PipelineController = async (ctx) => {
                 state.researchClarificationAnswer = chosen.length ? chosen.join(" | ") : answerText;
               }
             }
-            if (!isResearchQuestion(questions) && !isCommitGateQuestion(questions) && !clarAskedNow) {
-              const pairs = parseQuestionAnswerPairs(questions, answerText);
-              if (pairs.length) state.initAnswers = [...(state.initAnswers || []), ...pairs];
+            let initPairs = [];
+            const reviewerRecQuestion = isReviewerRecommendationsQuestion(questions);
+            const reviewFixQuestion = isReviewFixesQuestion(questions);
+            const diffCommentsQuestion = isDiffCommentsQuestion(questions);
+            if (!isResearchQuestion(questions) && !isCommitGateQuestion(questions) && !reviewerRecQuestion && !reviewFixQuestion && !diffCommentsQuestion && !clarAskedNow) {
+              initPairs = parseQuestionAnswerPairs(questions, answerText);
+              if (initPairs.length) state.initAnswers = [...(state.initAnswers || []), ...initPairs];
             }
             if (state.initPreferencesPending && !state.initPreferencesAsked && missingPreferenceQuestionParts(questions).length === 0) {
               state.initPreferencesAsked = true;
+              if (/\bREADY\b/i.test(String(state.initStatus || "")) && !state.initNeedsApply) state.initPreferencesPending = false;
             }
             if (state.initArchitecturePending && !state.initArchitectureAsked && missingArchitectureQuestionParts(questions).length === 0) {
               state.initArchitectureAsked = true;
@@ -1385,19 +2593,172 @@ const PipelineController = async (ctx) => {
             if (state.initContradictionPending && !state.initContradictionAsked && missingContradictionQuestionParts(questions).length === 0) {
               state.initContradictionAsked = true;
             }
+            if (initPairs.length && afterRoot && /\bREADY\b/i.test(String(state.initStatus || "")) && !state.initNeedsApply) {
+              try {
+                const archPair = initPairs.find((p) => /architect|base pattern/i.test(String(p.header || "") + " " + String(p.question || "")) || detectFastArchitectureToken(p.answer || ""));
+                const selected = archPair ? detectFastArchitectureToken(archPair.answer || "") : "";
+                const existing = selected ? await detectExistingArchitectureToken(afterRoot) : "";
+                if (selected && existing && selected !== existing) {
+                  state.initContradictionPending = true;
+                  state.initContradictionAsked = false;
+                  state.initContradictions = '"ARCHITECTURE.md declares existing ' + existing + ' architecture" vs "user selected ' + selected + ' architecture"';
+                  state.initNeedsApply = true;
+                  state.initApplyDone = false;
+                  state.initStatus = "NEEDS_INPUT (contradictions unresolved)";
+                }
+              } catch (e) {}
+            }
             if (isResearchQuestion(questions)) {
               const decision = selectedResearchDecision(answerText);
               if (decision) state.researchDecision = decision;
             }
+            if (reviewerRecQuestion) {
+              const answers = selectedAnswers(answerText);
+              const joined = answers.join(" | ") || answerText;
+              const sending = /^(?:Send\b|Send to implementer|Send fixes)/i.test(joined) && !/Skip/i.test(joined);
+              const rounds = Number(state.reviewRecommendationRounds || 0);
+              state.reviewRecommendationsAsked = true;
+              state.reviewRecommendationsPending = false;
+              if (sending && rounds < 1) {
+                state.reviewApproved = false;
+                state.reviewFixPending = true;
+                state.reviewRereviewPending = false;
+                state.reviewCompleted = true;
+                state.reviewFixAsked = true;
+                state.reviewFixSource = "recommendations";
+                state.reviewFixText = state.reviewRecommendations || "";
+                state.reviewRecommendationRounds = rounds + 1;
+                const norm = normalizeRecommendationText(state.reviewFixText);
+                if (norm) {
+                  const hist = Array.isArray(state.reviewRecommendationHistory) ? state.reviewRecommendationHistory : [];
+                  if (!hist.includes(norm)) state.reviewRecommendationHistory = [...hist, norm];
+                }
+                state.reviewRecommendationSnapshot = afterRoot ? await captureRepoSnapshot(afterRoot) : "";
+                state.reviewRecommendationNote = "";
+              } else if (sending) {
+                state.reviewRecommendationNote = "Not re-sent to implementer (recommendation round already used): " + String(state.reviewRecommendations || "").slice(0, 600);
+              }
+            }
+            if (reviewFixQuestion) {
+              const answers = selectedAnswers(answerText);
+              const joined = answers.join(" | ") || answerText;
+              state.reviewFixAsked = true;
+              if (/^(?:Send fixes|Send\b)/i.test(joined) && !/Skip/i.test(joined)) {
+                state.reviewFixPending = true;
+                state.reviewFixDeclined = false;
+                state.reviewFixSource = state.reviewFixSource || "changes";
+                state.pipelineStopped = false;
+              } else {
+                state.reviewFixPending = false;
+                state.reviewFixDeclined = true;
+                state.reviewFixSource = "";
+                state.reviewApproved = false;
+                state.pipelineStopped = true;
+                state.stopReason = "Reviewer requested changes; user declined fixes.";
+              }
+            }
+            if (diffCommentsQuestion) {
+              const answers = selectedAnswers(answerText);
+              const joined = answers.join(" | ") || answerText;
+              const sending = /^(?:Send\b|Send to implementer|Send comments)/i.test(joined) && !/(?:Skip|Discard|Return to commit|Cancel)/i.test(joined);
+              const comments = Array.isArray(state.diffReviewComments) ? state.diffReviewComments : [];
+              const note = String(state.diffReviewPromptText || "").trim();
+              if (sending) {
+                state.reviewApproved = false;
+                state.reviewFixPending = true;
+                state.reviewFixAsked = true;
+                state.reviewRereviewPending = false;
+                state.reviewCompleted = true;
+                state.reviewFixDeclined = false;
+                state.reviewFixSource = "diff_comments";
+                state.reviewFixText = formatDiffReviewCommentsForImplementer(comments, note);
+                state.diffReviewPhase = false;
+                state.diffReviewResumeAfterFix = true;
+                state.diffReviewSnapshotReady = false;
+                state.diffReviewFixRounds = Number(state.diffReviewFixRounds || 0) + 1;
+                state.commitGateAsked = false;
+                state.commitApproved = false;
+                state.commitDeclined = false;
+                state.reviewRecommendationNote = "";
+                state.pipelineStopped = false;
+                clearDiffReviewPromptState(state);
+              } else {
+                state.diffReviewPhase = false;
+                state.diffReviewResumeAfterFix = false;
+                state.diffReviewSnapshotReady = false;
+                state.commitGateAsked = false;
+                state.commitApproved = false;
+                state.commitDeclined = false;
+                clearDiffReviewPromptState(state);
+              }
+            }
             if (isCommitGateQuestion(questions)) {
               const answers = selectedAnswers(answerText);
-              const positive = answers.some(a => /^(Approve|Yes|Commit|Proceed|Confirm)\b/i.test(a) && !/(Cancel|Reject|No\b|Do not|Don't|Decline)/i.test(a));
-              if (positive) state.commitApproved = true;
+              const reviewFirst = answers.some(a => /^(?:Review diff\b|Review the diff\b)/i.test(a));
+              if (reviewFirst) {
+                state.diffReviewPhase = true;
+                state.diffReviewResumeAfterFix = false;
+                state.diffReviewSnapshotReady = false;
+                state.diffReviewPatchPath = "";
+                state.diffReviewJsonPath = "";
+                state.commitGateAsked = false;
+                state.commitApproved = false;
+                state.commitDeclined = false;
+                state.commitGateError = "";
+                clearDiffReviewPromptState(state);
+              } else {
+                const positive = answers.some(a => /^(Approve|Yes|Commit|Proceed|Confirm)\b/i.test(a) && !/(Cancel|Reject|No\b|Do not|Don't|Decline)/i.test(a));
+                state.commitGateAsked = true;
+                if (positive) {
+                  state.commitApproved = true;
+                  state.commitDeclined = false;
+                } else if (answers.some(a => /^(Do not commit|Cancel|Reject|No\b|Decline)/i.test(a))) {
+                  state.commitDeclined = true;
+                }
+              }
+            }
+            if (afterRoot) {
+              try {
+                const pending = await writePendingQuestionSpec(afterRoot, state);
+                if (pending) appendBlockToResult(event, "NEXT_QUESTION_SPEC_FILE: " + pending.rel + "\nNEXT_QUESTION_SPEC_KIND: " + pending.spec.kind);
+              } catch (e) {}
+              await persistState(afterRoot, event.sessionID, state);
             }
           }
         } catch (e) {}
       });
       if (afterReg) disposers.push(afterReg);
+    }
+
+    if (ctx && ctx.session && typeof ctx.session.hook === "function") {
+      try {
+        const promptReg = await ctx.session.hook("prompt", async (event) => {
+          try {
+            if (!event || !event.sessionID) return;
+            if (event.metadata && (event.metadata.synthetic === true || event.metadata.pipelineInternal === true)) return;
+            let promptRoot = null;
+            try { promptRoot = await resolveProjectRoot(ctx, event.sessionID); } catch (e) {}
+            if (!promptRoot) return;
+            const st = await loadPersistedState(promptRoot, event.sessionID);
+            if (!st || !st.diffReviewPhase) return;
+            if (!st.reviewApproved || st.commitApproved || st.commitDeclined || st.commitDone) return;
+            const text = String((event.prompt && event.prompt.text) || "").trim();
+            const rawComments = event.metadata && Array.isArray(event.metadata.comments) ? event.metadata.comments : [];
+            const comments = normalizeReviewComments(rawComments);
+            if (!comments.length && !text) return;
+            const msgId = String(event.messageID || "").trim() || ("captured_" + Date.now());
+            if (comments.length) {
+              st.diffReviewComments = mergeReviewComments(st.diffReviewComments, comments);
+              st.diffReviewPromptText = "";
+            } else {
+              st.diffReviewPromptText = text.slice(0, 4000);
+            }
+            st.diffReviewPromptMessageID = msgId;
+            await persistState(promptRoot, event.sessionID, st);
+          } catch (e) {}
+        });
+        if (promptReg) disposers.push(promptReg);
+      } catch (e) {}
     }
 
     if (ctx && typeof ctx.permission?.hook === "function") {

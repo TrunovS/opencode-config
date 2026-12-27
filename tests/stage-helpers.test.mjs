@@ -66,8 +66,9 @@ test("stage helpers build compact researcher/planner briefs and review facts", (
   assert.match(pb, /Arch X/);
   assert.ok(!pb.includes("# comment"));
   assert.match(compactConfig("a: 1\n# c\nb: 2\n"), /a: 1\nb: 2/);
-  const facts = summarizeReviewFacts({ branch: "feature/x", statusLines: ["?? src/a.cpp", "A  CMakeLists.txt"], changedFiles: ["src/a.cpp", "CMakeLists.txt", "README.md"], planFiles: ["src/a.cpp"], ignore: { stableIgnored: [] }, verifyScript: ".opencode/pipeline/pipeline-verify.mjs" });
+  const facts = summarizeReviewFacts({ branch: "feature/x", statusLines: ["?? src/a.cpp", "A  CMakeLists.txt"], changedFiles: ["src/a.cpp", "CMakeLists.txt", "README.md"], planFiles: ["src/a.cpp"], ignore: { stableIgnored: [] }, verifyScript: ".opencode/pipeline/pipeline-verify.mjs", vcsStatusError: "abort: .hgignore: invalid pattern (relre): *.o" });
   assert.deepEqual(facts.unplannedFiles, ["CMakeLists.txt", "README.md"]);
+  assert.match(facts.vcsStatusError, /invalid pattern/);
   const plan = "## Files to Create/Modify\n- `CMakeLists.txt` create\n- `src/main.cpp` create\n\n## Verification Commands\n```sh\ncmake\n```\n";
   assert.deepEqual(extractPlanFileList(plan).sort(), ["CMakeLists.txt", "src/main.cpp"]);
 });
@@ -103,4 +104,12 @@ test("stage helpers extract and validate research clarification options and open
   assert.equal(extractResearchClarification("- Options: 1 — Only A", "").needsClarification, false);
   // open questions alone trigger the gate
   assert.equal(extractResearchClarification("- Open Questions: 1 — Which runtime?", "").needsClarification, true);
+});
+
+test("stage helpers parse comma-numbered research options", () => {
+  const summary = "- Options: 3 — 1) manual argv loop in main.cpp (recommended), 2) getopt_long, 3) CLI11 library\n- Open Questions: 2 — accept --name=Alice equals form too?; missing --name value → error or default?";
+  const clar = extractResearchClarification(summary, "");
+  assert.deepEqual(clar.options, ["manual argv loop in main.cpp (recommended)", "getopt_long", "CLI11 library"]);
+  assert.deepEqual(clar.openQuestions, ["accept --name=Alice equals form too?", "missing --name value → error or default?"]);
+  assert.equal(clar.needsClarification, true);
 });

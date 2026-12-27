@@ -70,6 +70,37 @@ const CONTRADICTION_QUESTION = [{
   ]
 }];
 
+function answerInitQuestions(questions) {
+  const pick = (q, patterns) => {
+    for (const pat of patterns) {
+      const o = (q.options || []).find((opt) => pat.test(opt.label));
+      if (o) return o.label;
+    }
+    return q.options?.[0]?.label || "";
+  };
+  const answers = (questions || []).map((q) => {
+    const txt = (q.header + " " + q.question).toLowerCase();
+    let ans = q.options?.[0]?.label || "";
+    if (/ui language/.test(txt)) ans = pick(q, [/^English \(en\)/i, /English/i]);
+    else if (/artifact language/.test(txt)) ans = pick(q, [/Same as language\.ui/i, /Same as/i]);
+    else if (/generated files/.test(txt)) ans = pick(q, [/Keep (?:files )?as generated/i]);
+    else if (/base architecture|architecture pattern/.test(txt)) ans = pick(q, [/Layered Architecture/i]);
+    else if (/structural variant/.test(txt)) ans = pick(q, [/^None\b/i]);
+    else if (/organization|style/.test(txt)) ans = pick(q, [/N\/A/i, /Layered Architecture/i]);
+    else if (/alignment policy/.test(txt)) ans = pick(q, [/Not applicable/i]);
+    else if (/tests? policy|write tests/.test(txt)) ans = pick(q, [/^No\b/i, /skip tests/i]);
+    else if (/logging/.test(txt)) ans = pick(q, [/Recommended/i]);
+    else if (/documentation/.test(txt)) ans = pick(q, [/^No\b/i]);
+    else if (/commit strategy/.test(txt)) ans = pick(q, [/Single commit/i]);
+    else if (/methodology/.test(txt)) ans = pick(q, [/Implementation-first/i]);
+    else if (/tdd/.test(txt)) ans = pick(q, [/N\/A/i]);
+    else if (/specific requirements/.test(txt)) ans = pick(q, [/^None/i]);
+    else if (/branch/.test(txt)) ans = pick(q, [/^Create /i]);
+    return { q: q.question, a: ans };
+  });
+  return "User has answered your questions: " + answers.map((x) => JSON.stringify(x.q) + "=" + JSON.stringify(x.a)).join(", ") + ".";
+}
+
 let harnessSeq = 0;
 
 async function makeHarness(options = {}) {
@@ -101,6 +132,7 @@ async function makeHarness(options = {}) {
         calls.order.push("prompt:" + ctx._stage);
         childText = typeof options.reply === "function" ? options.reply(ctx._stage, text) : (options.reply || makeReply("READY"));
       },
+      hook: async (name, cb) => { hooks["session:" + name] = cb; return { dispose: async () => {} }; },
       wait: async () => {},
       context: async ({ sessionID }) => {
         calls.context.push(sessionID);
@@ -149,6 +181,7 @@ async function makeHarness(options = {}) {
       return event;
     },
     executeBefore: async (code) => hooks["tool:execute.before"]({ tool: "execute", agent: "pipeline", sessionID: SID, input: { code } }),
+    sessionPrompt: async (event) => hooks["session:prompt"]({ sessionID: SID, ...event }),
     executeEvent: async (code, timeout) => {
       const input = { code };
       if (timeout !== undefined) input.timeout = timeout;
@@ -616,6 +649,174 @@ test("controller allows reviewer re-review after implementer fixes approved-revi
   } finally { await h.cleanup(); }
 });
 
+test("approved reviewer recommendation with no implementer repo changes skips re-review and proceeds to commit gate", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-rec-noop-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.writeFile(path.join(root, ".gitignore"), ".opencode/\n.ai-factory/PLAN.md\n.ai-factory/RESEARCH.md\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\n");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n5. Commit Gate\n- feat: update readme\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const rec = "(Optional) Resolve host Xcode toolchain; no repo change needed.";
+    const implReply = "IMPLEMENTER_STATUS: COMPLETE\n\nSTAGE SUMMARY:\n- Status: IMPLEMENTER_STATUS: COMPLETE\n- Files: None\n- Reviewer Items: Not applicable — host toolchain issue\n\nWORK LOG:\n- no repo changes";
+    const h = await makeHarness({ root, reply: (stage) => stage === "implementer" ? implReply : makeReply("APPROVED") });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          goal: "Add a widget",
+          initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/add-a-widget" },
+          researchDecision: "skip",
+          planReady: true,
+          implementCompleted: true,
+          reviewCompleted: true,
+          reviewApproved: true,
+          reviewRecommendationsPending: true,
+          reviewRecommendationsAsked: false,
+          reviewRecommendations: rec
+        }
+      }));
+      const recQ = [{ header: "Reviewer recommendations", question: "Send these reviewer recommendations to the implementer before committing? " + rec, options: [{ label: "Send to implementer" }, { label: "Skip and proceed to commit approval" }] }];
+      const ev = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: recQ }, result: { content: [{ type: "text", text: 'User has answered your questions: "Reviewer recommendations?"="Send to implementer".' }] } };
+      await h.hooks["tool:execute.after"](ev);
+      const savedAfterQuestion = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(savedAfterQuestion[h.SID].reviewFixPending, true);
+      assert.equal(savedAfterQuestion[h.SID].reviewFixSource, "recommendations");
+      assert.equal(savedAfterQuestion[h.SID].reviewRecommendationRounds, 1);
+      assert.ok(savedAfterQuestion[h.SID].reviewRecommendationSnapshot, "baseline snapshot must be captured before implementer");
+
+      const res = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const payload = JSON.parse(res.content);
+      assert.equal(payload.status, "question");
+      assert.equal(payload.kind, "commit_gate");
+      assert.match(JSON.stringify(payload.questions), /Reviewer note \(not blocking, not re-sent\)/);
+      assert.match(JSON.stringify(payload.questions), /README\.md/);
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 1);
+      assert.equal(h.calls.create.filter((c) => c.agent === "reviewer").length, 0, "unchanged working tree must skip reviewer re-review");
+      const implPrompt = h.calls.prompt.map((p) => p.text).find((t) => t && t.includes("Reviewer recommendations to evaluate"));
+      assert.ok(implPrompt, "implementer prompt must use concise recommendation-pass instructions");
+      assert.match(implPrompt, /Not applicable — <reason>/);
+      assert.ok(implPrompt.includes(rec));
+      const saved = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(saved[h.SID].reviewApproved, true);
+      assert.equal(saved[h.SID].reviewRereviewPending, false);
+      assert.equal(saved[h.SID].reviewFixPending, false);
+      assert.equal(saved[h.SID].reviewRecommendationsPending, false);
+      assert.match(saved[h.SID].reviewRecommendationNote, /no repository changes/i);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("implementer change triggers one re-review and a recurring recommendation is not re-offered", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-rec-repeat-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.writeFile(path.join(root, ".gitignore"), ".opencode/\n.ai-factory/PLAN.md\n.ai-factory/RESEARCH.md\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\n");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n5. Commit Gate\n- feat: update readme\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const rec = "(Optional) Resolve host Xcode toolchain; no repo change needed.";
+    const implReply = "IMPLEMENTER_STATUS: COMPLETE\n\nSTAGE SUMMARY:\n- Status: IMPLEMENTER_STATUS: COMPLETE\n- Files: README.md\n- Reviewer Items: Not applicable — host toolchain issue\n\nWORK LOG:\n- touched project file";
+    const reviewReply = "**1. Verdict: STATUS: APPROVED**\n\n**2. Findings**\n- No code issues.\n\nReviewer Recommendations: " + rec + "\n\nSTAGE SUMMARY:\n- Verdict: STATUS: APPROVED\n- Reviewer Recommendations: " + rec + "\n\nWORK LOG:\n- re-review";
+    const h = await makeHarness({ root, reply: (stage) => stage === "implementer" ? implReply : reviewReply });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          goal: "Add a widget",
+          initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/add-a-widget" },
+          researchDecision: "skip",
+          planReady: true,
+          implementCompleted: true,
+          reviewCompleted: true,
+          reviewApproved: true,
+          reviewRecommendationsPending: true,
+          reviewRecommendationsAsked: false,
+          reviewRecommendations: rec
+        }
+      }));
+      const recQ = [{ header: "Reviewer recommendations", question: "Send these reviewer recommendations to the implementer before committing? " + rec, options: [{ label: "Send to implementer" }, { label: "Skip and proceed to commit approval" }] }];
+      const ev = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: recQ }, result: { content: [{ type: "text", text: 'User has answered your questions: "Reviewer recommendations?"="Send to implementer".' }] } };
+      await h.hooks["tool:execute.after"](ev);
+      await fs.writeFile(path.join(stateDir, "pipeline-reviewer.md"), "**1. Verdict: STATUS: APPROVED**\n\nReviewer Recommendations: " + rec + "\n", "utf8");
+      // Simulate a repository change by the implementer pass (baseline snapshot was captured before it).
+      await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\nagain\n");
+
+      const res = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const payload = JSON.parse(res.content);
+      assert.equal(payload.status, "question");
+      assert.equal(payload.kind, "commit_gate");
+      assert.match(JSON.stringify(payload.questions), /Reviewer note \(not blocking, not re-sent\)/);
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 1);
+      assert.equal(h.calls.create.filter((c) => c.agent === "reviewer").length, 1, "changed working tree gets exactly one re-review");
+      const reviewerPrompt = h.calls.prompt.map((p) => p.text).find((t) => t && t.includes("PREVIOUS REVIEWER REPORT"));
+      assert.ok(reviewerPrompt, "re-review prompt must include prior report");
+      assert.match(reviewerPrompt, /host\/environment\/toolchain\/optional observations are Notes only/);
+      const saved = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(saved[h.SID].reviewApproved, true);
+      assert.equal(saved[h.SID].reviewRereviewPending, false);
+      assert.equal(saved[h.SID].reviewRecommendationsPending, false);
+      assert.equal(saved[h.SID].reviewRecommendationRounds, 1);
+      assert.match(saved[h.SID].reviewRecommendationNote, /Not re-sent to implementer/);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("invalid Mercurial .hgignore blocks instead of silently finishing without Commit Gate", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-hgignore-error-test-"));
+  try {
+    execFileSync("hg", ["init"], { cwd: root });
+    await fs.mkdir(path.join(root, ".hg"), { recursive: true });
+    await fs.writeFile(path.join(root, ".hg/hgrc"), "[ui]\nusername = T <t@example.test>\n", "utf8");
+    await fs.writeFile(path.join(root, ".hgignore"), "^build/\n*.o\n", "utf8");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n## 5. Commit Gate\n- feat: add build ignore\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n", "utf8");
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          goal: "Add a widget",
+          initPreflight: { vcs: "hg", branch: "default", suggestedBranch: "feature/demo" },
+          researchDecision: "skip",
+          planReady: true,
+          implementCompleted: true,
+          reviewCompleted: true,
+          reviewApproved: true,
+          reviewRecommendationsPending: false
+        }
+      }));
+      const res = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const payload = JSON.parse(res.content);
+      assert.equal(payload.status, "blocked");
+      assert.match(payload.message, /VCS_STATUS_FAILED: hg status failed/);
+      assert.match(payload.message, /invalid pattern/);
+      assert.match(payload.message, /\.hgignore/);
+      const saved = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(saved[h.SID].pipelineStopped, true);
+      assert.match(saved[h.SID].commitGateError, /VCS_STATUS_FAILED/);
+      assert.equal(saved[h.SID].commitGateAsked, false);
+      await assert.rejects(fs.access(path.join(stateDir, "pipeline-pending-question.json")));
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
 test("controller forces execute timeout for tools.pipeline_stage calls to avoid backgrounding", async () => {
   const h = await makeHarness();
   try {
@@ -967,7 +1168,7 @@ test("controller uses deterministic assess fast path for already initialized sta
       ".ai-factory/config.yaml": "git:\n  branch_prefix: feature/\n",
       ".ai-factory/DESCRIPTION.md": "# Description\n",
       ".ai-factory/RULES.md": "# Rules\n",
-      ".ai-factory/ARCHITECTURE.md": "# Architecture\n",
+      ".ai-factory/ARCHITECTURE.md": "# Architecture: Layered Architecture\n",
       ".ai-factory/rules/base.md": "# Base rules\n",
       "AGENTS.md": "# Agents\n",
       ".gitignore": [
@@ -1020,4 +1221,652 @@ test("controller rejects redundant init APPLY_ANSWERS after READY on existing st
     await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Layered Architecture; Tests=Yes", false), /INIT_APPLY_NOT_REQUIRED/);
     assert.equal(h.calls.create.length, createdBefore, "redundant APPLY_ANSWERS must not spawn an init subagent");
   } finally { await h.cleanup(); }
+});
+
+test("controller writes deterministic question specs and persists pipeline state", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-spec-state-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# test\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/ARCHITECTURE.md"), "# Architecture: Layered Architecture\n");
+    const h = await makeHarness({ root, reply: makeInitReply("READY") });
+    try {
+      const out = await h.runStage("init", "Mode: ASSESS_ONLY", true);
+      assert.match(out.content, /QUESTION_SPEC_FILE: \.opencode\/pipeline\/pipeline-pending-question\.json/);
+      assert.match(out.content, /QUESTION_SPEC_KIND: init/);
+      const specPath = path.join(root, ".opencode/pipeline/pipeline-pending-question.json");
+      const spec = JSON.parse(await fs.readFile(specPath, "utf8"));
+      assert.equal(spec.kind, "init");
+      assert.ok(spec.questions.length >= 10);
+      const specText = JSON.stringify(spec.questions);
+      for (const token of ["UI language", "Artifact language", "Generated files", "Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices", "variant", "style", "alignment", "Tests", "Logging", "Documentation", "Commit", "Methodology", "Branch"]) {
+        assert.ok(specText.toLowerCase().includes(token.toLowerCase()), "spec includes " + token);
+      }
+      const statePath = path.join(root, ".opencode/pipeline/pipeline-state.json");
+      const stateFile = JSON.parse(await fs.readFile(statePath, "utf8"));
+      assert.equal(stateFile[h.SID].initSeen, true);
+      assert.match(String(stateFile[h.SID].initStatus), /READY/);
+
+      await h.questionBefore(spec.questions);
+      const ev = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: spec.questions }, result: { content: [{ type: "text", text: 'User has answered your questions: "Base architecture pattern for this project?"="Layered Architecture"; "Tests policy?"="No — skip tests".' }] } };
+      await h.hooks["tool:execute.after"](ev);
+      const nextSpec = JSON.parse(await fs.readFile(specPath, "utf8"));
+      assert.equal(nextSpec.kind, "research");
+      assert.match(JSON.stringify(nextSpec.questions), /Run research/);
+      assert.match(JSON.stringify(nextSpec.questions), /Skip research/);
+      assert.match(JSON.stringify(ev.result), /NEXT_QUESTION_SPEC_FILE: \.opencode\/pipeline\/pipeline-pending-question\.json/);
+      const stateFile2 = JSON.parse(await fs.readFile(statePath, "utf8"));
+      assert.equal(stateFile2[h.SID].initPreferencesAsked, true);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("controller blocks direct subagent calls from pipeline", async () => {
+  const h = await makeHarness();
+  try {
+    await assert.rejects(() => h.hooks["tool:execute.before"]({ tool: "subagent", agent: "pipeline", sessionID: h.SID, input: {} }), /USE_PIPELINE_STAGE_TOOL: Direct subagent calls are blocked/);
+  } finally { await h.cleanup(); }
+});
+
+test("controller detects architecture mismatch on READY existing project and requires contradiction resolution", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-arch-mismatch-test-"));
+  try {
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/ARCHITECTURE.md"), "# Architecture: Layered Architecture\n");
+    const h = await makeHarness({ root, reply: makeInitReply("READY") });
+    try {
+      await h.runStage("init", "Mode: ASSESS_ONLY", true);
+      const prefQ = combinedQuestion();
+      await h.questionBefore(prefQ);
+      await h.questionAfter(prefQ, 'User has answered your questions: "Architecture pattern?"="Structured Modules"; "Tests policy?"="Tests: Yes".');
+      const specPath = path.join(root, ".opencode/pipeline/pipeline-pending-question.json");
+      const spec = JSON.parse(await fs.readFile(specPath, "utf8"));
+      assert.equal(spec.kind, "init_contradiction");
+      assert.match(JSON.stringify(spec.questions), /ARCHITECTURE\.md declares existing layers architecture/);
+      await assert.rejects(() => h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Structured Modules", false), /INIT_CONTRADICTION_QUESTION_REQUIRED/);
+      const cq = spec.questions;
+      await h.questionBefore(cq);
+      await h.questionAfter(cq, 'User has answered your questions: "Resolve the quoted context contradictions:"="Align implementation to the selected architecture and update DESCRIPTION/RULES (Recommended)".');
+      const out = await h.runStage("init", "Mode: APPLY_ANSWERS. Answers: Structured Modules; Tests=Yes", false);
+      assert.match(out.content, /^STAGE: init/);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("controller registers deterministic pipeline_branch and pipeline_commit tools", async () => {
+  const h = await makeHarness();
+  try {
+    assert.equal(typeof h.tools.pipeline_branch?.execute, "function");
+    assert.equal(typeof h.tools.pipeline_commit?.execute, "function");
+  } finally { await h.cleanup(); }
+});
+
+test("pipeline_branch deterministically creates and verifies the selected git branch", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-branch-tool-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/demo" },
+          initAnswers: [{ header: "Branch", question: "Create a new branch?", answer: "Create feature/demo (Recommended)" }]
+        }
+      }));
+      const res = await h.tools.pipeline_branch.execute({}, { sessionID: h.SID });
+      assert.match(res.content, /^BRANCH_READY: feature\/demo/);
+      const branch = execFileSync("git", ["branch", "--show-current"], { cwd: root, encoding: "utf8" }).trim();
+      assert.equal(branch, "feature/demo");
+      const saved = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(saved[h.SID].selectedBranch, "feature/demo");
+      await assert.rejects(() => h.tools.pipeline_branch.execute({}, { sessionID: h.SID }), /BRANCH_EXISTS/);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("reviewer recommendations skip writes a deterministic commit_gate spec and pipeline_commit commits only approved files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-commit-tool-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/DESCRIPTION.md"), "# desc\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md", ".ai-factory/DESCRIPTION.md"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\n");
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n5. Commit Gate\n- feat: update readme\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/demo" },
+          planReady: true,
+          implementCompleted: true,
+          reviewCompleted: true,
+          reviewApproved: true,
+          reviewRecommendationsPending: true,
+          reviewRecommendationsAsked: false,
+          reviewRecommendations: "Optional note"
+        }
+      }));
+      const recQ = [{ header: "Reviewer recommendations", question: "Send these reviewer recommendations to the implementer before committing? Optional note", options: [{ label: "Send to implementer" }, { label: "Skip and proceed to commit approval" }] }];
+      const ev = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: recQ }, result: { content: [{ type: "text", text: 'User has answered your questions: "Reviewer recommendations?"="Skip and proceed to commit approval".' }] } };
+      await h.hooks["tool:execute.after"](ev);
+      assert.match(JSON.stringify(ev.result), /NEXT_QUESTION_SPEC_KIND: commit_gate/);
+      const specPath = path.join(stateDir, "pipeline-pending-question.json");
+      const spec = JSON.parse(await fs.readFile(specPath, "utf8"));
+      assert.equal(spec.kind, "commit_gate");
+      const specText = JSON.stringify(spec.questions);
+      assert.match(specText, /Commit these changes on branch main\?/);
+      assert.match(specText, /README\.md/);
+      assert.match(specText, /feat: update readme/);
+      const saved1 = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.deepEqual(saved1[h.SID].commitGateFiles, ["README.md"]);
+      assert.equal(saved1[h.SID].commitGateMessage, "feat: update readme");
+
+      // Not approved yet: commit tool must refuse.
+      await assert.rejects(() => h.tools.pipeline_commit.execute({}, { sessionID: h.SID }), /COMMIT_APPROVAL_REQUIRED/);
+      await h.questionBefore(spec.questions);
+      const approveEv = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: spec.questions }, result: { content: [{ type: "text", text: 'User has answered your questions: "Commit these changes on branch main? Files: README.md. Message: feat: update readme"="Approve commit".' }] } };
+      await h.hooks["tool:execute.after"](approveEv);
+      const saved2 = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(saved2[h.SID].commitApproved, true);
+      await assert.rejects(() => h.tools.pipeline_commit.execute({ message: "feat: different" }, { sessionID: h.SID }), /COMMIT_MESSAGE_NOT_APPROVED/);
+      const committed = await h.tools.pipeline_commit.execute({}, { sessionID: h.SID });
+      assert.match(committed.content, /^COMMITTED: [0-9a-f]+/);
+      assert.match(committed.content, /Files: README\.md/);
+      const log = execFileSync("git", ["log", "-1", "--pretty=%s"], { cwd: root, encoding: "utf8" }).trim();
+      assert.equal(log, "feat: update readme");
+      const status = execFileSync("git", ["status", "--short"], { cwd: root, encoding: "utf8" }).trim();
+      assert.ok(!status.includes("README.md"), "approved file must be committed cleanly");
+      const stat = execFileSync("git", ["show", "--name-only", "--pretty=", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+      assert.equal(stat, "README.md");
+      await assert.rejects(() => h.tools.pipeline_commit.execute({}, { sessionID: h.SID }), /COMMIT_ALREADY_DONE/);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("pipeline_advance deterministically drives questions, branch prep, stages, commit gate, and final report", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-advance-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# original\n");
+    await fs.mkdir(path.join(root, ".ai-factory/rules"), { recursive: true });
+    await fs.mkdir(path.join(root, ".opencode/skills/aif"), { recursive: true });
+    await fs.writeFile(path.join(root, ".opencode/skills/aif/SKILL.md"), "# aif\n");
+    const files = {
+      ".ai-factory/config.yaml": "git:\n  branch_prefix: feature/\n",
+      ".ai-factory/DESCRIPTION.md": "# Description\n",
+      ".ai-factory/RULES.md": "# Rules\n",
+      ".ai-factory/ARCHITECTURE.md": "# Architecture: Layered Architecture\n",
+      ".ai-factory/rules/base.md": "# Base rules\n",
+      "AGENTS.md": "# Agents\n",
+      ".gitignore": [".opencode/", ".ai-factory/*", "!.ai-factory/ARCHITECTURE.md", "!.ai-factory/DESCRIPTION.md", "!.ai-factory/RULES.md", "!.ai-factory/config.yaml", "!.ai-factory/rules/", "!.ai-factory/rules/**"].join("\n") + "\n"
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+      await fs.writeFile(path.join(root, rel), content, "utf8");
+    }
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "--", "README.md", ...Object.keys(files)], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "initialized context"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# original\nupdated\n");
+    const h = await makeHarness({ root, reply: (stage) => {
+      if (stage === "init") return makeInitReply("READY");
+      if (stage === "planner") return makeReply("PLAN_READY");
+      if (stage === "reviewer") return makeReply("APPROVED");
+      return makeReply("COMPLETE");
+    } });
+    try {
+      const r1 = await h.tools.pipeline_advance.execute({ goal: "Add a widget" }, { sessionID: h.SID });
+      const p1 = JSON.parse(r1.content);
+      assert.equal(p1.status, "question");
+      assert.equal(p1.kind, "init");
+      assert.ok(Array.isArray(p1.questions) && p1.questions.length >= 10);
+      assert.equal(h.calls.create.filter((c) => c.agent === "init").length, 0, "initialized stable project init must run in-process without an init child model session");
+      const pick = (q, patterns) => {
+        for (const pat of patterns) {
+          const o = (q.options || []).find((opt) => pat.test(opt.label));
+          if (o) return o.label;
+        }
+        return q.options?.[0]?.label || "";
+      };
+      const answers = p1.questions.map((q) => {
+        const txt = (q.header + " " + q.question).toLowerCase();
+        let ans = q.options?.[0]?.label || "";
+        if (/ui language/.test(txt)) ans = pick(q, [/^English \(en\)/i, /English/i]);
+        else if (/artifact language/.test(txt)) ans = pick(q, [/Same as language\.ui/i, /Same as/i]);
+        else if (/generated files/.test(txt)) ans = pick(q, [/Keep (?:files )?as generated/i]);
+        else if (/base architecture|architecture pattern/.test(txt)) ans = pick(q, [/Layered Architecture/i]);
+        else if (/structural variant/.test(txt)) ans = pick(q, [/^None\b/i]);
+        else if (/organization|style/.test(txt)) ans = pick(q, [/N\/A/i, /Layered Architecture/i]);
+        else if (/alignment policy/.test(txt)) ans = pick(q, [/Not applicable/i]);
+        else if (/tests? policy|write tests/.test(txt)) ans = pick(q, [/^No\b/i, /skip tests/i]);
+        else if (/logging/.test(txt)) ans = pick(q, [/Recommended/i]);
+        else if (/documentation/.test(txt)) ans = pick(q, [/^No\b/i]);
+        else if (/commit strategy/.test(txt)) ans = pick(q, [/Single commit/i]);
+        else if (/methodology/.test(txt)) ans = pick(q, [/Implementation-first/i]);
+        else if (/tdd/.test(txt)) ans = pick(q, [/N\/A/i]);
+        else if (/specific requirements/.test(txt)) ans = pick(q, [/^None/i]);
+        else if (/branch/.test(txt)) ans = pick(q, [/^Create /i]);
+        return { q: q.question, a: ans };
+      });
+      const answerText = "User has answered your questions: " + answers.map((x) => JSON.stringify(x.q) + "=" + JSON.stringify(x.a)).join(", ") + ".";
+      await h.questionBefore(p1.questions);
+      await h.questionAfter(p1.questions, answerText);
+      const r2 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p2 = JSON.parse(r2.content);
+      assert.equal(p2.status, "question");
+      assert.equal(p2.kind, "research");
+      assert.equal(execFileSync("git", ["branch", "--show-current"], { cwd: root, encoding: "utf8" }).trim(), "feature/add-a-widget");
+      await h.questionBefore(p2.questions);
+      await h.questionAfter(p2.questions, 'User has answered your questions: "Run a dedicated research stage for this task, or skip research and go straight to planning?"="Skip research".');
+      const r3 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p3 = JSON.parse(r3.content);
+      assert.equal(p3.status, "question");
+      assert.equal(p3.kind, "commit_gate");
+      assert.match(JSON.stringify(p3.questions), /README\.md/);
+      await h.questionBefore(p3.questions);
+      await h.questionAfter(p3.questions, 'User has answered your questions: "Commit these changes on branch feature/add-a-widget? Files: README.md. Message: chore: update project"="Approve commit".');
+      const r4 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p4 = JSON.parse(r4.content);
+      assert.equal(p4.status, "done");
+      assert.match(p4.finalReport, /## Timing Summary/);
+      assert.match(p4.finalReport, /\*\*Total stage time:\*\*/);
+      assert.match(p4.finalReport, /Committed/);
+      assert.equal(execFileSync("git", ["log", "-1", "--pretty=%s"], { cwd: root, encoding: "utf8" }).trim(), "chore: update project");
+      assert.equal(execFileSync("git", ["show", "--name-only", "--pretty=", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), "README.md");
+      const savedFinal = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-state.json"), "utf8"));
+      assert.equal(savedFinal[h.SID].initPreferencesPending, false);
+      assert.equal(savedFinal[h.SID].goal, "Add a widget");
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("pipeline_advance runs fast init assess and apply in-process with deterministic questions and no init child session", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-direct-init-test-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    const h = await makeHarness({ root });
+    try {
+      const r1 = await h.tools.pipeline_advance.execute({ goal: "Add a widget" }, { sessionID: h.SID });
+      const p1 = JSON.parse(r1.content);
+      assert.equal(p1.status, "question");
+      assert.equal(p1.kind, "init");
+      assert.equal(h.calls.create.filter((c) => c.agent === "init").length, 0, "assess must not create an init child model session");
+      assert.equal(h.calls.prompt.filter((p) => /DETERMINISTIC INIT FAST PATH/.test(p.text)).length, 0);
+      const qtext = JSON.stringify(p1.questions);
+      for (const label of ["Layered Architecture", "Structured Modules", "Explicit Architecture", "Microservices", "Tests policy", "Logging", "Documentation", "Commit strategy", "Methodology", "Branch"]) assert.ok(qtext.includes(label), "init question spec missing " + label);
+      const artifactAfterAssess = await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-init.md"), "utf8");
+      assert.match(artifactAfterAssess, /INIT_STATUS: NEEDS_INPUT/);
+      assert.ok((await fs.stat(path.join(root, ".opencode/pipeline/init-engine.mjs"))).isFile());
+      const engineInput = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/init-engine-input.json"), "utf8"));
+      assert.equal(engineInput.mode, "assess");
+      assert.equal(engineInput.goal, "Add a widget");
+      assert.ok((await fs.stat(path.join(root, ".opencode/pipeline/pipeline-init-summary.md"))).isFile());
+      await h.questionBefore(p1.questions);
+      await h.questionAfter(p1.questions, answerInitQuestions(p1.questions));
+      const r2 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p2 = JSON.parse(r2.content);
+      assert.equal(p2.status, "question");
+      assert.equal(p2.kind, "research");
+      assert.equal(h.calls.create.filter((c) => c.agent === "init").length, 0, "apply must not create an init child model session");
+      assert.equal(h.calls.create.length, 0, "no stage child sessions at all for direct init");
+      assert.equal(execFileSync("git", ["branch", "--show-current"], { cwd: root, encoding: "utf8" }).trim(), "feature/add-a-widget");
+      for (const rel of [".ai-factory/config.yaml", ".ai-factory/DESCRIPTION.md", ".ai-factory/RULES.md", ".ai-factory/ARCHITECTURE.md", ".ai-factory/rules/base.md", "AGENTS.md", ".gitignore"]) {
+        assert.ok((await fs.stat(path.join(root, rel))).isFile(), rel + " must be generated by direct apply");
+      }
+      const gitignore = await fs.readFile(path.join(root, ".gitignore"), "utf8");
+      assert.match(gitignore, /^\.ai-factory\/\*$/m);
+      assert.match(gitignore, /^!\.ai-factory\/ARCHITECTURE\.md$/m);
+      assert.doesNotMatch(gitignore, /^\.ai-factory\/$/m);
+      const artifactAfterApply = await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-init.md"), "utf8");
+      assert.match(artifactAfterApply, /INIT_STATUS: READY/);
+      const timings = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-timings.json"), "utf8"));
+      assert.deepEqual(timings.map((t) => t.stage), ["init", "init"]);
+      const saved = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-state.json"), "utf8"))[h.SID];
+      assert.equal(saved.initApplyDone, true);
+      assert.equal(saved.initPreferencesPending, false);
+      assert.equal(saved.initNeedsApply, false);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("pipeline_advance preserves the user goal across init reset and rejects placeholder goals", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-goal-persist-test-"));
+  try {
+    const h = await makeHarness({ root, reply: (stage) => stage === "init" ? makeInitReply("NEEDS_INPUT") : makeReply("READY") });
+    try {
+      const goal = "create hello world c++ cmake project c++17";
+      const res = await h.tools.pipeline_advance.execute({ goal }, { sessionID: h.SID });
+      const payload = JSON.parse(res.content);
+      assert.equal(payload.status, "question");
+      assert.equal(payload.kind, "init");
+      const saved = JSON.parse(await fs.readFile(path.join(root, ".opencode/pipeline/pipeline-state.json"), "utf8"))[h.SID];
+      assert.equal(saved.goal, goal);
+      assert.equal(saved.initGoal, goal);
+      let goalSeen = h.calls.prompt.some((p) => p.text.includes("Goal: " + goal));
+      const engineInputPath = path.join(root, ".opencode/pipeline/init-engine-input.json");
+      try {
+        const engineInput = JSON.parse(await fs.readFile(engineInputPath, "utf8"));
+        if (engineInput.goal === goal) goalSeen = true;
+        assert.notEqual(engineInput.goal, ".");
+      } catch (e) {}
+      assert.ok(goalSeen, "init prompt or engine input must carry the real goal");
+      assert.ok(!h.calls.prompt.some((p) => /Goal: \.[\s.]/.test(p.text)), "placeholder goal must not leak into prompts");
+      await assert.rejects(() => h.tools.pipeline_advance.execute({ goal: "." }, { sessionID: "ses_placeholder_goal" }), /PIPELINE_GOAL_REQUIRED/);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("Mercurial commit gate includes untracked files and commits them with a clean message", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-hg-commit-test-"));
+  try {
+    execFileSync("hg", ["init"], { cwd: root });
+    await fs.mkdir(path.join(root, ".hg"), { recursive: true });
+    await fs.writeFile(path.join(root, ".hg/hgrc"), "[ui]\nusername = T <t@example.test>\n", "utf8");
+    await fs.writeFile(path.join(root, ".hgignore"), "^build/\n", "utf8");
+    execFileSync("hg", ["add", ".hgignore"], { cwd: root });
+    execFileSync("hg", ["commit", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, ".hgignore"), "^build/\n^\\.opencode/\n^\\.ai-factory/PLAN\\.md$\n", "utf8");
+    await fs.writeFile(path.join(root, "CMakeLists.txt"), "cmake_minimum_required(VERSION 3.16)\nproject(app)\n", "utf8");
+    await fs.mkdir(path.join(root, "src"), { recursive: true });
+    await fs.writeFile(path.join(root, "src/main.cpp"), "int main() { return 0; }\n", "utf8");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n## 5. Commit Gate\n- **Conventional Commits message:** `feat: minimal C++17 CMake hello-world project`,\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n", "utf8");
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({
+        [h.SID]: {
+          initSeen: true,
+          initStatus: "INIT_STATUS: READY",
+          initPreflight: { vcs: "hg", branch: "default", suggestedBranch: "feature/demo" },
+          planReady: true,
+          implementCompleted: true,
+          reviewCompleted: true,
+          reviewApproved: true,
+          reviewRecommendationsPending: true,
+          reviewRecommendationsAsked: false,
+          reviewRecommendations: "Optional note"
+        }
+      }));
+      const recQ = [{ header: "Reviewer recommendations", question: "Send these reviewer recommendations to the implementer before committing? Optional note", options: [{ label: "Send to implementer" }, { label: "Skip and proceed to commit approval" }] }];
+      const ev = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: recQ }, result: { content: [{ type: "text", text: 'User has answered your questions: "Reviewer recommendations?"="Skip and proceed to commit approval".' }] } };
+      await h.hooks["tool:execute.after"](ev);
+      const spec = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-pending-question.json"), "utf8"));
+      assert.equal(spec.kind, "commit_gate");
+      const specText = JSON.stringify(spec.questions);
+      assert.match(specText, /CMakeLists\.txt/);
+      assert.match(specText, /src\/main\.cpp/);
+      assert.match(specText, /\.hgignore/);
+      assert.match(specText, /Message: feat: minimal C\+\+17 CMake hello-world project\"/);
+      const saved1 = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.deepEqual(saved1[h.SID].commitGateFiles, [".hgignore", "CMakeLists.txt", "src/main.cpp"]);
+      assert.equal(saved1[h.SID].commitGateMessage, "feat: minimal C++17 CMake hello-world project");
+      await h.questionBefore(spec.questions);
+      const approveEv = { tool: "question", status: "completed", agent: "pipeline", sessionID: h.SID, input: { questions: spec.questions }, result: { content: [{ type: "text", text: 'User has answered your questions: "Commit these changes?"="Approve commit".' }] } };
+      await h.hooks["tool:execute.after"](approveEv);
+      const committed = await h.tools.pipeline_commit.execute({}, { sessionID: h.SID });
+      assert.match(committed.content, /^COMMITTED: [0-9a-f]+/);
+      const desc = execFileSync("hg", ["log", "-r", ".", "--template", "{desc}"], { cwd: root, encoding: "utf8" }).trim();
+      assert.equal(desc, "feat: minimal C++17 CMake hello-world project");
+      const committedFiles = execFileSync("hg", ["log", "-r", ".", "--template", "{files}"], { cwd: root, encoding: "utf8" }).trim().split(/\s+/).sort();
+      assert.deepEqual(committedFiles, [".hgignore", "CMakeLists.txt", "src/main.cpp"]);
+      const status = execFileSync("hg", ["status", "-mardu"], { cwd: root, encoding: "utf8" }).trim();
+      for (const f of [".hgignore", "CMakeLists.txt", "src/main.cpp"]) assert.ok(!status.includes(f), f + " must be committed cleanly; status=" + status);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("diff review uses the built-in panel hint, captures line comments, and sends them to the implementer", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-diff-review-git-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.writeFile(path.join(root, ".gitignore"), ".opencode/\n.ai-factory/PLAN.md\n.ai-factory/RESEARCH.md\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\n");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n## 5. Commit Gate\n- **Conventional Commits message:** `feat: update readme`,\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const implReply = "IMPLEMENTER_STATUS: COMPLETE\n\nSTAGE SUMMARY:\n- Status: IMPLEMENTER_STATUS: COMPLETE\n- Files: README.md\n- Reviewer Items: Fixed — README.md heading updated\n\nWORK LOG:\n- addressed diff review comments";
+    const reviewReply = "**1. Verdict: STATUS: APPROVED**\n\n**2. Findings**\n- No issues.\n\nReviewer Recommendations: None\n\nSTAGE SUMMARY:\n- Verdict: STATUS: APPROVED\n- Reviewer Recommendations: None\n\nWORK LOG:\n- re-review after diff comments";
+    const h = await makeHarness({ root, reply: (stage) => stage === "implementer" ? implReply : stage === "reviewer" ? reviewReply : makeReply("READY") });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({ [h.SID]: {
+        initSeen: true, initStatus: "INIT_STATUS: READY", goal: "Add a widget",
+        initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/add-a-widget" },
+        selectedBranch: "main", researchDecision: "skip", planReady: true, implementCompleted: true, reviewCompleted: true, reviewApproved: true
+      }}));
+      const r1 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p1 = JSON.parse(r1.content);
+      assert.equal(p1.status, "question");
+      assert.equal(p1.kind, "commit_gate");
+      assert.match(JSON.stringify(p1.questions), /Review diff first/);
+      await h.questionBefore(p1.questions);
+      await h.questionAfter(p1.questions, 'User has answered your questions: "Commit these changes?"="Review diff first".');
+      const savedReview = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(savedReview[h.SID].diffReviewPhase, true);
+      assert.equal(savedReview[h.SID].commitGateAsked, false);
+      await assert.rejects(() => fs.access(path.join(stateDir, "pipeline-pending-question.json")), "review phase has no pending question form");
+
+      const r2 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p2 = JSON.parse(r2.content);
+      assert.equal(p2.status, "review");
+      assert.equal(p2.kind, "diff_review");
+      assert.match(p2.message, /Review and files/);
+      assert.match(p2.message, /\/diff/);
+      assert.match(p2.message, /Uncommitted/);
+      assert.match(p2.message, /Nothing is committed without explicit approval/);
+      assert.equal(p2.snapshotPath, ".opencode/pipeline/pipeline-review.patch");
+      const patch1 = await fs.readFile(path.join(root, p2.snapshotPath), "utf8");
+      assert.match(patch1, /diff --git a\/README\.md b\/README\.md/);
+      assert.match(patch1, /\+updated/);
+      const meta1 = JSON.parse(await fs.readFile(path.join(root, p2.snapshotMetaPath), "utf8"));
+      assert.equal(meta1.vcs, "git");
+      assert.equal(meta1.branch, "main");
+      assert.deepEqual(meta1.files, ["README.md"]);
+      assert.equal(meta1.message, "feat: update readme");
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 0);
+
+      await h.sessionPrompt({
+        messageID: "msg_comments_1",
+        prompt: { text: "The user made the following comment regarding line 2 (new) of README.md: Add a clear intro." },
+        metadata: { comments: [{ id: "c1", path: "README.md", selection: { startLine: 2, endLine: 2, side: "additions", endSide: "additions" }, comment: "Add a clear intro.", preview: "updated", origin: "review" }] }
+      });
+      const savedPrompt = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(savedPrompt[h.SID].diffReviewPromptMessageID, "msg_comments_1");
+      assert.equal(savedPrompt[h.SID].diffReviewComments.length, 1);
+      assert.equal(savedPrompt[h.SID].diffReviewComments[0].side, "new");
+      assert.equal(savedPrompt[h.SID].diffReviewComments[0].preview, "updated");
+
+      const r3 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p3 = JSON.parse(r3.content);
+      assert.equal(p3.status, "question");
+      assert.equal(p3.kind, "diff_comments");
+      assert.match(JSON.stringify(p3.questions), /README\.md:2 \[new side\]/);
+      assert.match(JSON.stringify(p3.questions), /Add a clear intro\./);
+      assert.match(JSON.stringify(p3.questions), /Send to implementer/);
+      assert.match(JSON.stringify(p3.questions), /Skip comments/);
+      await h.questionBefore(p3.questions);
+      await h.questionAfter(p3.questions, 'User has answered your questions: "Diff review comments?"="Send to implementer".');
+      const savedSend = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(savedSend[h.SID].reviewApproved, false);
+      assert.equal(savedSend[h.SID].reviewFixPending, true);
+      assert.equal(savedSend[h.SID].reviewFixSource, "diff_comments");
+      assert.equal(savedSend[h.SID].diffReviewResumeAfterFix, true);
+      assert.equal(savedSend[h.SID].diffReviewFixRounds, 1);
+      assert.match(savedSend[h.SID].reviewFixText, /User diff-review comments/);
+      assert.match(savedSend[h.SID].reviewFixText, /README\.md:2 \[new side\] — Add a clear intro\./);
+      assert.deepEqual(savedSend[h.SID].diffReviewComments, []);
+
+      const r4 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p4 = JSON.parse(r4.content);
+      assert.equal(p4.status, "review");
+      assert.equal(p4.kind, "diff_review");
+      assert.match(p4.message, /Diff-review round 1/);
+      assert.match(p4.message, /re-approved/);
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 1);
+      assert.equal(h.calls.create.filter((c) => c.agent === "reviewer").length, 1);
+      const implPrompt = h.calls.prompt.map((p) => p.text).find((t) => t && t.includes("User diff-review comments"));
+      assert.ok(implPrompt, "implementer receives structured diff-review comments");
+      assert.match(implPrompt, /README\.md:2 \[new side\] — Add a clear intro\./);
+      assert.match(implPrompt, /Fixed — <files \+ change>/);
+      const meta2 = JSON.parse(await fs.readFile(path.join(root, p4.snapshotMetaPath), "utf8"));
+      assert.equal(meta2.fixRounds, 1);
+
+      await h.sessionPrompt({ messageID: "msg_proceed_1", prompt: { text: "Proceed to Commit Gate" }, metadata: {} });
+      const r5 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p5 = JSON.parse(r5.content);
+      assert.equal(p5.status, "question");
+      assert.equal(p5.kind, "commit_gate");
+      assert.match(JSON.stringify(p5.questions), /Approve commit/);
+      await h.questionBefore(p5.questions);
+      await h.questionAfter(p5.questions, 'User has answered your questions: "Commit these changes?"="Approve commit".');
+      const r6 = await h.tools.pipeline_advance.execute({}, { sessionID: h.SID });
+      const p6 = JSON.parse(r6.content);
+      assert.equal(p6.status, "done");
+      assert.match(p6.finalReport, /Committed/);
+      assert.equal(execFileSync("git", ["log", "-1", "--pretty=%s"], { cwd: root, encoding: "utf8" }).trim(), "feat: update readme");
+      assert.equal(execFileSync("git", ["show", "--name-only", "--pretty=", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), "README.md");
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("diff review comments can be skipped and plain TUI notes become fix requests", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-diff-review-skip-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.writeFile(path.join(root, ".gitignore"), ".opencode/\n.ai-factory/PLAN.md\n.ai-factory/RESEARCH.md\n");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
+    execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: root });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "init"], { cwd: root });
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nchanged\n");
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n## 5. Commit Gate\n- feat: update readme\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({ [h.SID]: {
+        initSeen: true, initStatus: "INIT_STATUS: READY", goal: "Add a widget",
+        initPreflight: { vcs: "git", branch: "main", suggestedBranch: "feature/add-a-widget" },
+        selectedBranch: "main", researchDecision: "skip", planReady: true, implementCompleted: true, reviewCompleted: true, reviewApproved: true
+      }}));
+      const p1 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      await h.questionBefore(p1.questions);
+      await h.questionAfter(p1.questions, 'User has answered your questions: "Commit these changes?"="Review diff first".');
+      const p2 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p2.status, "review");
+      await h.sessionPrompt({ messageID: "m1", prompt: { text: "comment note" }, metadata: { comments: [{ path: "README.md", lines: [2, 2], side: "additions", comment: "Tighten wording." }] } });
+      const p3 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p3.kind, "diff_comments");
+      assert.match(JSON.stringify(p3.questions), /README\.md:2 \[new side\] — Tighten wording\./);
+      await h.questionBefore(p3.questions);
+      await h.questionAfter(p3.questions, 'User has answered your questions: "Diff review comments?"="Skip comments".');
+      const p4 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p4.status, "question");
+      assert.equal(p4.kind, "commit_gate");
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 0);
+      const savedSkip = JSON.parse(await fs.readFile(path.join(stateDir, "pipeline-state.json"), "utf8"));
+      assert.equal(savedSkip[h.SID].diffReviewPhase, false);
+      assert.deepEqual(savedSkip[h.SID].diffReviewComments, []);
+      assert.equal(savedSkip[h.SID].diffReviewFixRounds, 0);
+
+      await h.questionBefore(p4.questions);
+      await h.questionAfter(p4.questions, 'User has answered your questions: "Commit these changes?"="Review diff first".');
+      const p5 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p5.status, "review");
+      await h.sessionPrompt({ messageID: "m2", prompt: { text: "Skip the test changes; simplify the heading at README.md:2" }, metadata: {} });
+      const p6 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p6.kind, "diff_comments");
+      assert.match(JSON.stringify(p6.questions), /Send this diff-review note/);
+      assert.match(JSON.stringify(p6.questions), /Skip the test changes; simplify the heading at README\.md:2/);
+      await h.questionBefore(p6.questions);
+      await h.questionAfter(p6.questions, 'User has answered your questions: "Diff review comments?"="Skip comments".');
+      const p7 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p7.status, "question");
+      assert.equal(p7.kind, "commit_gate");
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 0);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("Mercurial diff review snapshot covers modified, untracked, and missing files without relying on a default branch", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-diff-review-hg-"));
+  try {
+    await fs.writeFile(path.join(root, "README.md"), "# demo\n");
+    await fs.writeFile(path.join(root, "gone.txt"), "bye\n");
+    await fs.writeFile(path.join(root, ".hgignore"), "^\\.opencode/\n^\\.ai-factory/PLAN\\.md$\n^\\.ai-factory/RESEARCH\\.md$\n");
+    execFileSync("hg", ["init"], { cwd: root });
+    execFileSync("hg", ["branch", "feature/demo"], { cwd: root });
+    execFileSync("hg", ["add", "README.md", "gone.txt", ".hgignore"], { cwd: root });
+    execFileSync("hg", ["commit", "-u", "T", "-m", "init"], { cwd: root });
+    assert.equal(execFileSync("hg", ["branch"], { cwd: root, encoding: "utf8" }).trim(), "feature/demo");
+    assert.throws(() => execFileSync("hg", ["log", "-r", "default"], { cwd: root, stdio: "ignore" }), "fixture must not contain a default revision");
+    await fs.writeFile(path.join(root, "README.md"), "# demo\nupdated\n");
+    await fs.writeFile(path.join(root, "new.txt"), "new file\n");
+    await fs.unlink(path.join(root, "gone.txt"));
+    await fs.mkdir(path.join(root, ".ai-factory"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/PLAN.md"), "# Plan\n\n## 5. Commit Gate\n- feat: hg review\n\nSTAGE SUMMARY:\n- Status: PLAN_READY: PROCEED_TO_IMPLEMENT\n");
+    const h = await makeHarness({ root });
+    try {
+      const stateDir = path.join(root, ".opencode/pipeline");
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(path.join(stateDir, "pipeline-state.json"), JSON.stringify({ [h.SID]: {
+        initSeen: true, initStatus: "INIT_STATUS: READY", goal: "Add a widget",
+        initPreflight: { vcs: "hg", branch: "feature/demo", suggestedBranch: "feature/demo-2" },
+        selectedBranch: "feature/demo", researchDecision: "skip", planReady: true, implementCompleted: true, reviewCompleted: true, reviewApproved: true
+      }}));
+      const p1 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p1.status, "question");
+      assert.equal(p1.kind, "commit_gate");
+      assert.match(JSON.stringify(p1.questions), /Review diff first/);
+      await h.questionBefore(p1.questions);
+      await h.questionAfter(p1.questions, 'User has answered your questions: "Commit these changes?"="Review diff first".');
+      const p2 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p2.status, "review");
+      assert.equal(p2.kind, "diff_review");
+      assert.match(p2.message, /Mercurial/);
+      assert.match(p2.message, /Uncommitted/);
+      assert.match(p2.message, /Branch and Last turn/);
+      assert.match(p2.message, /Review and files/);
+      const patch = await fs.readFile(path.join(root, p2.snapshotPath), "utf8");
+      assert.match(patch, /diff --git a\/README\.md b\/README\.md/);
+      assert.match(patch, /\+updated/);
+      assert.match(patch, /diff --git a\/new\.txt b\/new\.txt/);
+      assert.match(patch, /new file mode 100644/);
+      assert.match(patch, /\+new file/);
+      assert.match(patch, /diff --git a\/gone\.txt b\/gone\.txt/);
+      assert.match(patch, /deleted file mode 100644/);
+      assert.match(patch, /-bye/);
+      const meta = JSON.parse(await fs.readFile(path.join(root, p2.snapshotMetaPath), "utf8"));
+      assert.equal(meta.vcs, "hg");
+      assert.equal(meta.branch, "feature/demo");
+      assert.deepEqual(meta.files, ["README.md", "gone.txt", "new.txt"]);
+      assert.equal(meta.message, "feat: hg review");
+      assert.ok(meta.head && meta.head.length > 0, "snapshot records the Mercurial parent node");
+      await h.sessionPrompt({ messageID: "mh1", prompt: { text: "Proceed to Commit Gate" }, metadata: {} });
+      const p3 = JSON.parse((await h.tools.pipeline_advance.execute({}, { sessionID: h.SID })).content);
+      assert.equal(p3.status, "question");
+      assert.equal(p3.kind, "commit_gate");
+      assert.equal(h.calls.create.filter((c) => c.agent === "implementer").length, 0);
+    } finally { await h.cleanup(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

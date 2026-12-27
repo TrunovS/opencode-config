@@ -12,6 +12,7 @@ import {
   buildAssessReport,
   buildApplyReport,
   isInitializedReady,
+  detectContextContradictions,
   runAssess,
   runApply
 } from "../lib/init-engine.js";
@@ -219,6 +220,34 @@ test("init engine detects initialized stable projects and returns READY with com
     const result = await runAssess(root, { preflight: { ...readyPreflight, projectRoot: root } });
     assert.equal(result.status, "READY");
     assert.match(result.report, /^INIT_STATUS: READY/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("init engine deterministically detects context contradictions and reports NEEDS_INPUT", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oc-init-contradiction-test-"));
+  try {
+    await fs.mkdir(path.join(root, ".ai-factory/rules"), { recursive: true });
+    await fs.writeFile(path.join(root, ".ai-factory/ARCHITECTURE.md"), "# Architecture: Layered Architecture\n", "utf8");
+    await fs.writeFile(path.join(root, ".ai-factory/DESCRIPTION.md"), "# Project Description\n\n**Pattern:** Layered Architecture\n", "utf8");
+    await fs.writeFile(path.join(root, ".ai-factory/RULES.md"), "# Rules\nFollow the Layered Architecture.\n", "utf8");
+    await fs.writeFile(path.join(root, ".ai-factory/rules/base.md"), "# Base\nFollow Layered Architecture.\n", "utf8");
+    await fs.writeFile(path.join(root, "AGENTS.md"), "# AGENTS\nArchitecture: Layered Architecture\n", "utf8");
+    await fs.writeFile(path.join(root, ".ai-factory/config.yaml"), "language:\n  ui: en\n  artifacts: en\nrules:\n  base: .ai-factory/rules/base.md\n", "utf8");
+    const answers = { pattern: "layers", patternDef: { name: "Layered Architecture" }, language: { ui: "en", artifacts: "en" } };
+    const clean = await detectContextContradictions(root, answers);
+    assert.deepEqual(clean, []);
+    await fs.writeFile(path.join(root, ".ai-factory/DESCRIPTION.md"), "# Project Description\n\n**Pattern:** Structured Modules\n", "utf8");
+    await fs.writeFile(path.join(root, ".ai-factory/config.yaml"), "language:\n  ui: ru\n  artifacts: en\nrules:\n  base: .ai-factory/rules/base.md\n", "utf8");
+    const conflicts = await detectContextContradictions(root, answers);
+    assert.ok(conflicts.some((c) => /DESCRIPTION\.md Pattern declares Structured Modules but selected architecture is Layered Architecture/.test(c)));
+    assert.ok(conflicts.some((c) => /config\.yaml language\.ui=ru vs selected language\.ui=en/.test(c)));
+    const report = buildApplyReport(answers, { vcs: "git", branch: "main" }, { contradictions: conflicts, ignoreNote: "stableIgnored=none; workingIgnored=all" });
+    assert.match(report, /^INIT_STATUS: NEEDS_INPUT/);
+    assert.match(report, /- Status: INIT_STATUS: NEEDS_INPUT/);
+    assert.match(report, /- Contradictions: "DESCRIPTION\.md Pattern declares Structured Modules/);
+    assert.match(report, /Align implementation to the selected architecture and update DESCRIPTION\/RULES/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
